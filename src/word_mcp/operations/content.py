@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from word_mcp.errors import InvalidArgument, TargetNotFound
-from word_mcp.operations import insert_caption, pick
+from word_mcp.errors import InvalidArgument, TargetNotFound, UnsupportedOnThisBuild
+from word_mcp.media import document_images, find_image, image_source
+from word_mcp.operations import (
+    check_expect,
+    insert_caption,
+    inspect_removal,
+    pick,
+)
 
 WD_WRAP_INLINE = 0
 WD_WRAP_SQUARE = 1
 WD_WRAP_TIGHT = 2
 WD_WRAP_THROUGH = 3
 WD_WRAP_TOP_BOTTOM = 4
-
-
-def find_inline_shape(session, index: int, doc):
-    return pick(session, doc.InlineShapes, index, "image", "images")
 
 
 def edit_media(
@@ -29,40 +31,71 @@ def edit_media(
     label: str = "Figure",
     title: str = "",
     position: str = "below",
+    image_id: str = "",
+    alt: str = "",
+    text: str = "",
+    data: str = "",
+    expect: str | None = None,
+    confirm: bool = False,
 ) -> dict:
     doc = session.doc()
     session.require_writable()
 
     if action == "insert":
-        if not path:
-            raise InvalidArgument("action='insert' needs a path.")
+        if not path and not data:
+            raise InvalidArgument("action='insert' needs a path or data.")
         match = resolve(session, spec)
+        source = image_source(path=path, data=data)
         shape = session.guard(
             lambda: doc.InlineShapes.AddPicture(
-                FileName=path, LinkToFile=False, SaveWithDocument=True, Range=match.handle
+                FileName=source, LinkToFile=False, SaveWithDocument=True,
+                Range=match.handle,
             )
         )
         _apply_size(session, shape, width, height)
-        return {
+        offset = int(session.guard(lambda: shape.Range.Start))
+        item = _item_at(session, offset, "inline")
+        payload = {
             "inserted_image": True,
             "at": match.describe(),
             "width": float(session.guard(lambda: shape.Width)),
             "height": float(session.guard(lambda: shape.Height)),
         }
+        if item is not None:
+            payload.update(
+                image_index=item["image_index"], image_id=item["image_id"],
+                placement=item["placement"],
+            )
+        return payload
 
-    shape = find_inline_shape(session, image_index, doc)
+    ref = _resolve_image(session, image_index, image_id)
 
     if action == "size":
-        _apply_size(session, shape, width, height)
+        _apply_size(session, ref.shape, width, height)
         return {
             "image": image_index,
-            "width": float(session.guard(lambda: shape.Width)),
-            "height": float(session.guard(lambda: shape.Height)),
+            "image_index": ref.index,
+            "image_id": ref.image_id,
+            "placement": ref.placement,
+            "width": float(session.guard(lambda: ref.shape.Width)),
+            "height": float(session.guard(lambda: ref.shape.Height)),
         }
 
     if action == "wrap":
         if wrap == "inline":
-            return {"image": image_index, "wrap": "inline"}
+            if ref.placement == "floating":
+                inline = session.guard(lambda: ref.shape.ConvertToInlineShape())
+                offset = int(session.guard(lambda: inline.Range.Start))
+                item = _item_at(session, offset, "inline")
+                if item is None:
+                    raise UnsupportedOnThisBuild(
+                        "The inline image did not reappear in the index."
+                    )
+                return {
+                    "image_index": item["image_index"], "image_id": item["image_id"],
+                    "wrap": "inline", "placement": "inline",
+                }
+            return {"image_index": ref.index, "image_id": ref.image_id, "wrap": "inline"}
         mapping = {
             "square": WD_WRAP_SQUARE,
             "tight": WD_WRAP_TIGHT,
@@ -71,16 +104,81 @@ def edit_media(
         }
         if wrap not in mapping:
             raise InvalidArgument(f"Unknown wrap {wrap!r}.", allowed=["inline", *mapping])
-        floating = session.guard(lambda: shape.ConvertToShape())
+        if ref.placement != "inline":
+            raise InvalidArgument("This image is already floating.", image_id=ref.image_id)
+        floating = session.guard(lambda: ref.shape.ConvertToShape())
         session.guard(lambda: setattr(floating.WrapFormat, "Type", mapping[wrap]))
-        return {"image": image_index, "wrap": wrap}
+        offset = int(session.guard(lambda: floating.Anchor.Start))
+        item = _item_at(session, offset, "floating")
+        if item is None:
+            raise UnsupportedOnThisBuild("The wrapped image did not reappear in the index.")
+        return {
+            "image_index": item["image_index"], "image_id": item["image_id"],
+            "wrap": wrap, "placement": "floating",
+            "note": "Wrapping moves the image to the floating group; image_id is stable.",
+        }
+
+    if action == "alt":
+        value = text if text else alt
+        session.guard(lambda: setattr(ref.shape, "AlternativeText", value))
+        return {"image_index": ref.index, "image_id": ref.image_id, "alt": value}
 
     if action == "caption":
         if position not in ("above", "below"):
             raise InvalidArgument(f"Unknown position {position!r}.", allowed=["above", "below"])
-        return _caption_image(session, shape, label, title, position)
+        return _caption_image(session, _anchor(ref), label, title, position)
 
-    raise InvalidArgument(f"Unknown action {action!r}.", allowed=["insert", "size", "wrap", "caption"])
+    if action == "replace":
+        if not path and not data:
+            raise InvalidArgument("action='replace' needs path or data.")
+        anchor = _anchor(ref)
+        check_expect(session, anchor, expect)
+        inspect_removal(session, anchor, confirm)
+        old_width, old_height = ref.width, ref.height
+        source = image_source(path=path, data=data)
+        shape = session.guard(
+            lambda: doc.InlineShapes.AddPicture(
+                FileName=source, LinkToFile=False, SaveWithDocument=True, Range=anchor
+            )
+        )
+        _apply_size(
+            session, shape,
+            width if width is not None else old_width,
+            height if height is not None else old_height,
+        )
+        session.guard(lambda: ref.shape.Delete())
+        new_offset = int(session.guard(lambda: shape.Range.Start))
+        item = _item_at(session, new_offset, "inline")
+        if item is None:
+            raise UnsupportedOnThisBuild("The replacement image did not reappear in the index.")
+        return {
+            "image_index": item["image_index"], "image_id": item["image_id"],
+            "replaced": True, "placement": item["placement"],
+            "width": float(session.guard(lambda: shape.Width)),
+            "height": float(session.guard(lambda: shape.Height)),
+        }
+
+    raise InvalidArgument(
+        f"Unknown action {action!r}.",
+        allowed=["insert", "size", "wrap", "caption", "alt", "replace"],
+    )
+
+
+def _resolve_image(session, image_index: int | None, image_id: str):
+    return find_image(session, image_index or None, image_id)
+
+
+def _anchor(ref):
+    return ref.shape.Range if ref.placement == "inline" else ref.shape.Anchor
+
+
+def _item_at(session, offset: int, placement: str) -> dict | None:
+    """The indexed entry at an anchor offset, newest first when several share it."""
+    candidates = [
+        item for item in document_images(session)["images"]
+        if item["placement"] == placement and item["anchor_offset"] == offset
+    ]
+    return max(candidates, key=lambda item: item["image_index"]) if candidates else None
 
 
 def _apply_size(session, shape, width, height) -> None:
@@ -90,9 +188,9 @@ def _apply_size(session, shape, width, height) -> None:
         session.guard(lambda: setattr(shape, "Height", height))
 
 
-def _caption_image(session, shape, label: str, title: str, position: str) -> dict:
+def _caption_image(session, anchor, label: str, title: str, position: str) -> dict:
     """Insert a caption paragraph next to the image's paragraph."""
-    para = session.guard(lambda: shape.Range.Paragraphs(1).Range)
+    para = session.guard(lambda: anchor.Paragraphs(1).Range)
     return insert_caption(session, para, label, title, position)
 
 

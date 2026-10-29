@@ -10,6 +10,16 @@ from word_mcp.errors import InvalidArgument
 from word_mcp.history import ChangeStack
 
 
+def validate_ooxml(ooxml: str) -> None:
+    """The one element/namespace check both OOXML entry points use."""
+    if not ooxml.strip().startswith("<"):
+        raise InvalidArgument("ooxml must start with an XML element.")
+    if "<w:" not in ooxml and "xmlns:w" not in ooxml:
+        raise InvalidArgument(
+            "ooxml must be WordprocessingML, for example <w:p>...</w:p> with the w namespace."
+        )
+
+
 def insert_ooxml(
     session,
     stack: ChangeStack,
@@ -20,17 +30,15 @@ def insert_ooxml(
 ) -> dict:
     doc = session.doc()
     session.require_writable()
-    if not ooxml.strip().startswith("<"):
-        raise InvalidArgument("ooxml must start with an XML element.")
-    if "<w:" not in ooxml and "xmlns:w" not in ooxml:
-        raise InvalidArgument(
-            "ooxml must be WordprocessingML, for example <w:p>...</w:p> with the w namespace."
-        )
+    validate_ooxml(ooxml)
     match = resolve(session, spec)
     handle = match.handle
     before = str(session.guard(lambda: handle.Text))
     session.guard(lambda: handle.InsertXML(ooxml))
-    change = stack.record("text", "insert ooxml", handle, container=match.container, text_before=before)
+    change = stack.record(
+        "text", "insert ooxml", handle, container=match.container, text_before=before,
+        text_after=str(session.guard(lambda: handle.Text)),
+    )
     return {
         "operation_id": change.op_id,
         "inserted": len(ooxml),

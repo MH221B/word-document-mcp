@@ -60,6 +60,10 @@ rather than eating the break and merging the next paragraph into the heading.
 | `find_text` | `text`, `container`, `heading_path`, `style`, `wildcards`, `match_case`, `limit=20` | Candidates with context. Never fails on ambiguity. When the index is cold, `heading_path` is null; the search does not build it. |
 | `inspect_document` | `refresh=false` | Template path, protection, track-changes state, styles, comments, revisions, bookmarks, content controls, properties. Read once per document version and cached, so a repeat call is nearly free; `refresh=true` re-reads it after a change made by hand in Word. |
 | `get_ooxml` | `target` | Flat WordprocessingML for the range. |
+| `document_images` | none | Inline and floating images in one 1-based index (inline first), with `image_id`, alt text, width and height in points, paragraph, and anchor offset. |
+| `get_image` | `image_index=1`, `image_id=""` | The embedded image bytes as base64, with name, MIME type, and byte count. Prefer `image_id`, which survives a wrap. |
+| `page_image` | `page=1`, `dpi=96` | One page as base64 PNG. Pages 1-10, 48-200 dpi, 12,000,000-pixel budget. Needs the `images` extra and a build whose clipboard copy Pillow can read; otherwise `missing_extra` or `unsupported_on_this_build`. |
+| `read_tables` | `table_index=None` | Every table, or one, as a 2-D cell matrix. See the table detail below for merged and empty cells. |
 
 `deviations_from_style` lists only the properties where direct formatting differs
 from the style definition, so an empty dict means the paragraph is
@@ -86,15 +90,65 @@ a partial batch carries an error and no `at`.
 Actions: `character`, `paragraph`, `clear`, `copy_from` where `source` is another target.
 The result carries `at` for the target range.
 
-`manage_style` (`action`, `target`, `name`, `based_on`, `formatting`, `confirm`)
-Actions: `list`, `create`, `update`, `delete`, `apply`.
+`manage_style` (`action`, `target`, `name`, `based_on`, `formatting`, `confirm`, `template_path`)
+Actions: `list`, `create`, `update`, `delete`, `apply`, `roles`, `copy_from_template`.
+`roles` is read-only and returns the styles new content should follow: `heading`
+for levels 1-9 (an unused level borrows the nearest level the document uses),
+`heading_levels` for the levels actually in use, and `body`, `list_bullet`,
+`list_number`, `caption`, `table`, `code`, `quote`. A role with no matching style
+in the document falls back to the body style. `copy_from_template` requires
+`confirm=true` and `template_path`, and returns `added`, `overwritten`,
+`style_count_before`, `style_count_after`, `duplicate_names`, and
+`template_styles_known`. Same-name styles are replaced in place, never
+duplicated; names are matched case-insensitively.
 
 `manage_list` (`target`, `action`, `list_format`, `level`, `start_at`)
 Actions: `apply`, `continue`, `restart`, `set_level`.
 
-`edit_table` (`action`, `target`, `table_index`, `row`, `column`, `rows`, `columns`, `values`, `formatting`, `label`, `title`, `position`)
-Actions: `insert`, `add_rows`, `add_columns`, `delete_row`, `delete_column`, `merge_cells`, `split_cell`, `format_cell`, `style`, `header_row`, `caption`.
-Cell formatting keys are `background`, `width`, and `font`.
+`edit_table` (`action`, `target`, `table_index`, `row`, `column`, `rows`, `columns`, `values`, `formatting`, `label`, `title`, `position`, `confirm`, `row_end`, `column_end`, `value`, `shading`, `sort_order`, `width`, `alignment`, `bold`, `autofit`, `borders`, `header`, `style`, `placement`, `heading`, `heading_path`, `expect`)
+Actions: `insert`, `add_rows`, `add_columns`, `delete_row`, `delete_column`,
+`delete_rows`, `delete_columns`, `merge_cells`, `split_cell`, `format_cell`,
+`fill`, `sort`, `width`, `shading`, `alignment`, `bold`, `autofit`, `borders`,
+`delete_table`, `style`, `header_row`, `caption`.
+
+`row` and `column` are 1-based. `row_end`/`column_end` make a range; a missing
+end means one cell. `fill` writes `value`; `shading` takes `#RRGGBB` (converted
+to Word's BGR); `sort` takes `sort_order` `ascending` or `descending` and excludes
+the header row; `width` is points, for `column` or the whole table; `alignment` is
+`left`, `center`, or `right`; `bold` is required; `autofit` is `content`,
+`window`, or `fixed`; `borders` is `none`, `single`, `double`, `dashed`, or
+`dotted`. `delete_table`, `delete_row`, `delete_column`, `delete_rows`,
+`delete_columns`, and `merge_cells` call the Task 2 removal guard, so content
+Word cannot restore needs `confirm=true`; a row or column range includes the
+containing table, so the guard reports `tables: 1`. A shape or comment in the
+affected range is reported the same way.
+
+`insert` accepts `header=true` for a repeating header row, `style` for a table
+style name, `autofit` for the new table, and `placement="section_end"` with
+`heading`/`heading_path` instead of a target. It returns `table_index`, which is
+the new table's position even when it is not the last table. A target inside a
+table is refused rather than nested. Style and autofit are validated before the
+table is created.
+
+Every action on a table with merged cells is refused with `merged_positions`
+except whole-table formatting, an addressable cell write, and `delete_table`.
+Word cannot address every grid position after a merge, and refuses `Sort` and
+`Rows(i)` outright on some merges, so the operation does not guess a span.
+
+`read_tables` (`table_index`)
+Reads every table, or one, as a 2-D matrix using the same `table_matrix` as
+`document_context`. `rows` and `columns` are Word's counts; a merged cell appears
+once at Word's origin and the position Word will not address is an empty string.
+`merged_positions` names those positions. Empty cells are empty strings; a
+multi-paragraph cell keeps its internal `\r`. Returns `tables` (each with
+`table`, `rows`, `columns`, `cells`, `merged_positions`) and `count`.
+
+`set_cell` (`table_index`, `row`, `column`, `text`, `expect`)
+Writes one cell and returns `previous`, `text`, `merged`, and `merged_positions`.
+`expect` refuses a stale cell with `expect_mismatch`. A merged-away position
+raises `invalid_argument` rather than guessing a merge origin; writing the merge
+origin changes Word's merged cell once and reports the table's
+`merged_positions`.
 
 `edit_page_layout` (`action`, `target`, `section`, `orientation`, `points`, `columns`, `side`, `which`, `text`, `different_first_page`, `odd_and_even`)
 Actions: `page_setup`, `section_break`, `header_footer`, `flags`.
@@ -103,8 +157,8 @@ Actions: `page_setup`, `section_break`, `header_footer`, `flags`.
 `edit_fields` (`action`, `target`, `field`, `toc_options`)
 Actions: `insert` (`field` is `page`, `date`, or `sequence`), `update`, `update_all`, `toc`, `table_of_figures`.
 
-`edit_media` (`action`, `target`, `image_index`, `path`, `width`, `height`, `wrap`, `label`, `title`, `position`)
-Actions: `insert`, `size`, `wrap`, `caption`. `wrap` is `inline`, `square`, `tight`, `through`, or `top_bottom`.
+`edit_media` (`action`, `target`, `image_index`, `image_id`, `path`, `data`, `width`, `height`, `wrap`, `label`, `title`, `position`, `alt`, `text`, `expect`, `confirm`)
+Actions: `insert`, `size`, `wrap`, `caption`, `alt`, `replace`. `wrap` is `inline`, `square`, `tight`, `through`, or `top_bottom`. `image_id` is the stable address from `document_images`; `data` accepts a base64 data URI or raw base64. `replace` keeps the old size unless `width` or `height` is given, and `confirm` guards deletion.
 
 `edit_links` (`action`, `target`, `address`, `sub_address`, `screen_tip`, `display_text`, `name`, `text`)
 Actions: `hyperlink`, `bookmark_add`, `bookmark_find`, `footnote`, `endnote`.
@@ -129,6 +183,28 @@ Inserts a WordprocessingML fragment. Flat `w:` markup, not the `pkg:package`
 wrapper the Office.js API uses. Prefer the typed tools, and use this for
 constructs with no object model.
 
+`insert_markdown` (`target`, `markdown_text`, `placement`, `heading`, `heading_path`, `confirm`)
+Renders CommonMark through markdown-it-py, which needs the `authoring` extra; a
+missing extra returns `missing_extra`. `placement` is `before`, `after`,
+`section_end`, or `cursor`; `before`/`after` need `target`, and `section_end`
+needs `heading` or `heading_path`. A non-empty cursor selection is replaced only
+with `confirm=true`. Blocks follow the styles `manage_style("roles")` reports,
+not the paragraph being replaced. An image title such as `"7.5 cm"` sets its
+width; the image tools still use points. The result reports
+`inserted_blocks`, `tables_inserted`, `images_inserted`, `start`, `end`,
+`order_verified`, `tables_verified`, `styles`, and `undo_grouped`, all read back
+from Word. If Word cannot group the undo record, `undo_grouped` is false.
+
+`replace_section` (`heading`, `heading_path`, `markdown_text`, `expect`, `confirm`, `replace_heading`)
+Replaces one heading's body in place. `expect` refuses stale text with
+`expect_mismatch`. Images, comments, tables, and fields need `confirm=true`, or
+the call refuses with `content_loss_refused`. A section break is refused even
+with confirm. `replace_heading=true` needs the Markdown to start with a heading
+and keeps the heading's level. Returns `section`, `removed`,
+`replaced_with_blocks`, `tables_inserted`, `images_inserted`,
+`heading_preserved`, `section_breaks_preserved`, `order_verified`,
+`tables_verified`, and `undo_grouped`.
+
 ## Errors
 
 | Code | What to do |
@@ -144,6 +220,9 @@ constructs with no object model.
 | `protected_document` | Editing restrictions are on. Report them. |
 | `read_only_document` | The document opened read-only. Report it. |
 | `confirmation_required` | Re-issue with `confirm=true` once the user agrees. |
+| `content_loss_refused` | The range holds images, comments, tables, fields, or a section break. Section breaks are never removable. |
+| `expect_mismatch` | The range no longer holds `expect`; re-read it before writing. |
+| `missing_extra` | Install the named extra, for example `.[authoring]` or `.[images]`. |
 | `invalid_argument` | The message names the problem and usually the allowed values. |
 | `word_error` | A Word COM failure the server could not classify, or the busy timeout. The message carries Word's error. |
 

@@ -64,6 +64,22 @@ class InvalidArgument(WordMcpError):
     code = "invalid_argument"
 
 
+class ExpectMismatch(WordMcpError):
+    code = "expect_mismatch"
+
+
+class ContentLossRefused(WordMcpError):
+    code = "content_loss_refused"
+
+
+class MissingExtra(WordMcpError):
+    code = "missing_extra"
+
+
+class UnsupportedOnThisBuild(WordMcpError):
+    code = "unsupported_on_this_build"
+
+
 class MacrosUnavailable(WordMcpError):
     code = "macros_unavailable"
 

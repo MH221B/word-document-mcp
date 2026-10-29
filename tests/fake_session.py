@@ -14,10 +14,13 @@ class FakePara:
 
 
 class FakeHandle:
-    def __init__(self, index: int):
+    def __init__(self, index: int, text: str = ""):
         self.index = index
         self.Start = index
         self.End = index + 1
+        # A real Word range answers .Text; the token store compares it to prove
+        # the range still covers the text it was resolved from.
+        self.Text = text
 
 
 class FakeSession:
@@ -78,7 +81,7 @@ class FakeSession:
                     style=para.style,
                     container="body",
                     snippet=para.text[:80],
-                    handle=FakeHandle(i),
+                    handle=FakeHandle(i, para.text),
                 )
             )
         if spec.occurrence is not None:

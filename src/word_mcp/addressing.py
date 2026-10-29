@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import threading
 from dataclasses import dataclass, field, fields
 from typing import Any
 
@@ -41,6 +42,8 @@ class TargetSpec:
     heading_path: str | None = None
     container: str = "body"
     occurrence: int | None = None
+    # Appended, not inserted: existing positional construction keeps its meaning.
+    whole_word: bool = False
 
     @classmethod
     def from_dict(cls, data: dict) -> "TargetSpec":
@@ -97,21 +100,25 @@ class TokenStore:
     def __init__(self, limit: int = 1000) -> None:
         self._items: dict[str, Match] = {}
         self._limit = limit
+        self._lock = threading.RLock()
 
     def add(self, match: Match) -> str:
-        token = match.token or secrets.token_hex(4)
-        match.token = token
-        self._items[token] = match
-        while len(self._items) > self._limit:
-            self._items.pop(next(iter(self._items)))
-        return token
+        with self._lock:
+            token = match.token or secrets.token_hex(4)
+            match.token = token
+            self._items[token] = match
+            while len(self._items) > self._limit:
+                self._items.pop(next(iter(self._items)))
+            return token
 
     def get(self, token: str) -> Match:
-        match = self._items.get(token)
-        if match is None:
-            raise StaleToken(
-                f"Anchor {token} is unknown. Read the document again to get a fresh one."
-            )
+        with self._lock:
+            match = self._items.get(token)
+            if match is None:
+                raise StaleToken(
+                    f"Anchor {token} is unknown. Read the document again to get a fresh one."
+                )
+        # Validate outside the lock: it performs a COM read on the worker.
         self.validate(match)
         return match
 
@@ -121,17 +128,31 @@ class TokenStore:
             return
         try:
             if handle.Start > handle.End:
-                raise StaleToken(f"Anchor {match.token} no longer covers any content.")
+                raise StaleToken(
+                    f"Anchor {match.token} no longer covers any content."
+                )
+            # Coordinates alone are not identity: Word moves a range with the
+            # text, so a token whose text was replaced still has a valid
+            # start/end. Compare the text too.
+            current = str(handle.Text).replace("\r", "").replace("\x07", "")
+            if normalise(current) != normalise(match.text):
+                raise StaleToken(
+                    f"Anchor {match.token} now holds different text; read again.",
+                    expected=match.text[:200],
+                    actual=current[:200],
+                )
         except StaleToken:
             raise
         except Exception as exc:  # the range's document was closed
-            del self._items[match.token]
+            with self._lock:
+                self._items.pop(match.token, None)
             raise StaleToken(
                 f"Anchor {match.token} is no longer valid; the document changed."
             ) from exc
 
     def clear(self) -> None:
-        self._items.clear()
+        with self._lock:
+            self._items.clear()
 
 
 def normalise(text: str) -> str:

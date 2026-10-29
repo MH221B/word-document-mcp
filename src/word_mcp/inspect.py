@@ -21,6 +21,40 @@ from word_mcp.session import story_range
 
 TOKENS = TokenStore()
 
+FIND_MIN_LIMIT = 1
+FIND_MAX_LIMIT = 50
+# Measured and rejected on Word 16.0: the per-paragraph text cache added a Range.End
+# read per hit (about as expensive as the Range.Text read it saved) plus one
+# paragraph read, so the 20-near-hit median got 0.9% better at best and 24% worse
+# when a paragraph held five hits. See docs/superpowers/reports/
+# 2026-10-28-find-parity-benchmark.md. Kept as an off switch for a future attempt.
+DENSE_TEXT_CACHE = False
+
+
+def check_find_limit(limit: int) -> int:
+    """The tool schema promises 1-50; anything else is a caller error."""
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise InvalidArgument("limit must be an integer between 1 and 50.")
+    if not FIND_MIN_LIMIT <= limit <= FIND_MAX_LIMIT:
+        raise InvalidArgument(
+            f"limit must be between {FIND_MIN_LIMIT} and {FIND_MAX_LIMIT}.",
+            limit=limit,
+            max=FIND_MAX_LIMIT,
+        )
+    return limit
+
+
+def text_matches(pattern: str, candidate: str, match_case: bool) -> bool:
+    """Whether a result really contains the pattern, honouring match_case.
+
+    Word's search can ignore case while the reported text does not; the old
+    `norm in normalise(text)` check was always case-insensitive and reported
+    `matched: true` for a case-sensitive search that only matched loosely.
+    """
+    if match_case:
+        return normalise(pattern) in normalise(candidate)
+    return normalise(pattern).casefold() in normalise(candidate).casefold()
+
 
 def heading_path_of(paragraphs: list, paragraph_index: int) -> str:
     """Walk back to the nearest enclosing headings, nearest last.
@@ -81,16 +115,22 @@ def match_from_range(
     container: str = "body",
     need_style: bool = True,
     doc_end: int | None = None,
+    text: str | None = None,
+    start: int | None = None,
 ) -> Match:
     """Wrap a Word range as a Match and register an anchor token for it.
 
     Body context comes from the structure index when it is warm. A cold body
     answers with a live paragraph count and no heading path; a header or footer
     has its own offset space, so it is scanned within its own story.
+
+    `text` is the match text when the caller already has it (the dense-result
+    cache slices it out of one paragraph read); only a None reads the range.
+    `start` is the same deal for the range's Start offset.
     """
     name, _ = split_container(container)
     if index is not None:
-        offset = session.guard(lambda: handle.Start)
+        offset = start if start is not None else session.guard(lambda: handle.Start)
         paragraph_index = index.paragraph_index(offset)
         path = index.heading_path(offset)
     elif name == "body":
@@ -101,7 +141,9 @@ def match_from_range(
         path = None
     else:
         paragraph_index, path, _ = paragraph_context(session, handle, paragraphs)
-    text = str(session.guard(lambda: handle.Text)).replace("\r", "").replace("\x07", "")
+    if text is None:
+        text = str(session.guard(lambda: handle.Text))
+    text = text.replace("\r", "").replace("\x07", "")
     style = str(session.guard(lambda: handle.Style.NameLocal)) if need_style else ""
     match = Match(
         token="",
@@ -291,13 +333,25 @@ def search_range(session, doc: Any, spec: TargetSpec):
     return story_range(doc, spec.container)
 
 
-def find_all(session, spec: TargetSpec, stop_after: int | None = None) -> list[Match]:
+def _paragraph_text(session, doc, index, paragraph_number: int) -> tuple[int, str]:
+    start = index.paragraph_starts[paragraph_number]
+    rng = session.guard(lambda p=start: doc.Range(p, p).Paragraphs(1).Range)
+    return start, str(session.guard(lambda r=rng: r.Text))
+
+
+def find_all(
+    session, spec: TargetSpec, stop_after: int | None = None,
+    max_matches: int = MAX_CANDIDATES,
+) -> list[Match]:
     """Every match, without the ambiguity failure. Used by find_text.
 
     `stop_after` bounds the walk. Word redefines the searched range on every
     Execute and describing one match costs a few tens of milliseconds, so a
     caller that wants the first few matches must not pay for the rest. The scan
     itself is ~0.25 s.
+
+    `max_matches` is the hard cap: find_text keeps the 50 of MAX_CANDIDATES,
+    replace_all passes a larger bound so it can prove a search is bounded.
 
     A cold body is labelled live. A heading_path filter is the one search that
     builds the structure index, because it asks for structure.
@@ -324,26 +378,49 @@ def find_all(session, spec: TargetSpec, stop_after: int | None = None) -> list[M
         find.Wrap = 0  # wdFindStop
         find.MatchCase = spec.match_case
         find.MatchWildcards = spec.wildcards
+        find.MatchWholeWord = spec.whole_word
         if spec.style:
             find.Style = spec.style
         return find
 
     find = session.guard(_setup)
     found: list[Match] = []
+    paragraph_uses: dict[int, int] = {}
+    paragraph_text: dict[int, tuple[int, str]] = {}
     while session.guard(lambda: bool(find.Execute())):
         # Word redefines the searched range to the match, so Duplicate it before
         # the next Execute moves it on. doc.Range() would map these offsets into
         # the body and lose the match inside a header or footer.
         rng = session.guard(lambda: find.Parent.Duplicate)
+        text = None
+        start = None
+        if DENSE_TEXT_CACHE and index is not None:
+            # The offsets are only read when the cache can use them: on a cold
+            # search this costs exactly what the uncached path costs.
+            start = int(session.guard(lambda: rng.Start))
+            key = index.paragraph_index(start)
+            if key >= 0:
+                seen = paragraph_uses.get(key, 0)
+                if seen and key in paragraph_text:
+                    end = int(session.guard(lambda: rng.End))
+                    p_start, p_text = paragraph_text[key]
+                    if 0 <= start - p_start <= end - p_start <= len(p_text):
+                        text = p_text[start - p_start : end - p_start]
+                    # else the range crosses a cell boundary; read it directly
+                if text is None:
+                    text = str(session.guard(lambda: rng.Text))
+                    if seen == 1:  # second use: one read serves this match onwards
+                        paragraph_text[key] = _paragraph_text(session, doc, index, key)
+                paragraph_uses[key] = seen + 1
         found.append(
             match_from_range(
                 session, rng, index, paragraphs, spec.container,
-                bool(spec.style), doc_end,
+                bool(spec.style), doc_end, text=text, start=start,
             )
         )
         if stop_after is not None and len(found) >= stop_after:
             break
-        if len(found) >= MAX_CANDIDATES:
+        if len(found) >= max_matches:
             break
     return found
 

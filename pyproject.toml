@@ -7,6 +7,8 @@ dependencies = ["mcp>=1.2,<2", "pywin32>=306"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "python-docx>=1.1"]
+authoring = ["markdown-it-py>=3,<4"]
+images = ["Pillow>=10,<12"]
 
 [project.scripts]
 word-mcp = "word_mcp.__main__:main"

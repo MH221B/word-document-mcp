@@ -54,3 +54,47 @@ def test_only_newest_can_be_reverted():
     with pytest.raises(InvalidArgument) as exc:
         history.revert(Session(), stack, older.op_id)
     assert "newest" in str(exc.value).lower()
+
+
+def test_revert_refuses_when_the_live_text_moved_on():
+    import pytest as _pytest
+
+    from word_mcp.errors import StaleToken
+    from word_mcp.history import Change, ChangeStack, revert
+
+    class _Rng:
+        Text = "edited by the user"
+
+        @property
+        def Duplicate(self):
+            return self
+
+    class _Session:
+        def guard(self, fn):
+            return fn()
+
+        def doc(self):
+            class _Doc:
+                @staticmethod
+                def Content():
+                    return None
+            return _Doc()
+
+        def unpin(self):
+            pass
+
+    stack = ChangeStack()
+    stack._items.append(
+        Change(op_id=1, kind="text", description="replace", start=1, end=2,
+               text_before="old", text_after="agent text")
+    )
+    # story_range needs a real doc; patch it so the test stays offline.
+    import word_mcp.history as history
+
+    original = history.story_range
+    history.story_range = lambda doc, container: _Rng()
+    try:
+        with _pytest.raises(StaleToken):
+            revert(_Session(), stack, 1)
+    finally:
+        history.story_range = original

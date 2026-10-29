@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from word_mcp.errors import InvalidArgument, WordMcpError
+from word_mcp.addressing import normalise
+from word_mcp.errors import InvalidArgument, StaleToken, WordMcpError
 from word_mcp.inspect import FONT_PROPS as _FONT_PROPS
 from word_mcp.session import story_range
 
@@ -22,6 +24,8 @@ class Change:
     container: str = "body"
     text_before: str = ""
     format_before: dict = field(default_factory=dict)
+    # Appended so existing positional construction keeps its meaning.
+    text_after: str = ""
 
 
 class ChangeStack:
@@ -29,37 +33,44 @@ class ChangeStack:
         self._items: list[Change] = []
         self._depth = depth
         self._next_id = 1
+        self._lock = threading.RLock()
 
     def record(self, kind: str, description: str, rng: Any, **kwargs) -> Change:
-        change = Change(
-            op_id=self._next_id,
-            kind=kind,
-            description=description,
-            start=int(rng.Start),
-            end=int(rng.End),
-            **kwargs,
-        )
-        self._next_id += 1
-        self._items.append(change)
-        del self._items[: max(0, len(self._items) - self._depth)]
-        return change
+        start, end = int(rng.Start), int(rng.End)  # COM read, outside the lock
+        with self._lock:
+            change = Change(
+                op_id=self._next_id,
+                kind=kind,
+                description=description,
+                start=start,
+                end=end,
+                **kwargs,
+            )
+            self._next_id += 1
+            self._items.append(change)
+            del self._items[: max(0, len(self._items) - self._depth)]
+            return change
 
     def newest(self) -> Change | None:
-        return self._items[-1] if self._items else None
+        with self._lock:
+            return self._items[-1] if self._items else None
 
     def by_id(self, op_id: int) -> Change:
-        for change in reversed(self._items):
-            if change.op_id == op_id:
-                return change
-        raise InvalidArgument(f"No recorded change with id {op_id}.")
+        with self._lock:
+            for change in reversed(self._items):
+                if change.op_id == op_id:
+                    return change
+            raise InvalidArgument(f"No recorded change with id {op_id}.")
 
     def pop(self) -> Change:
-        if not self._items:
-            raise WordMcpError("There is nothing to revert.")
-        return self._items.pop()
+        with self._lock:
+            if not self._items:
+                raise WordMcpError("There is nothing to revert.")
+            return self._items.pop()
 
     def clear(self) -> None:
-        self._items.clear()
+        with self._lock:
+            self._items.clear()
 
 
 def revert(session, stack: ChangeStack, op_id: int) -> dict:
@@ -78,6 +89,15 @@ def revert(session, stack: ChangeStack, op_id: int) -> dict:
     session.guard(lambda: setattr(rng, "Start", change.start))
     session.guard(lambda: setattr(rng, "End", change.end))
     if change.kind == "text":
+        live = str(session.guard(lambda: rng.Text))
+        if normalise(live) != normalise(change.text_after):
+            raise StaleToken(
+                "This change was edited or undone in Word, so reverting it "
+                "would overwrite newer content.",
+                operation_id=op_id,
+                expected=change.text_after[:200],
+                actual=live[:200],
+            )
         session.guard(lambda: setattr(rng, "Text", change.text_before))
     elif change.kind == "format":
         for prop, value in change.format_before.items():

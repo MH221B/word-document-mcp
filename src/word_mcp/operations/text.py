@@ -1,10 +1,19 @@
-"""edit_text and format_text."""
+"""edit_text, format_text and bounded replace_all."""
 
 from __future__ import annotations
 
-from word_mcp.errors import InvalidArgument, WordMcpError
+from word_mcp.addressing import TargetSpec
+from word_mcp.errors import ExpectMismatch, InvalidArgument, WordMcpError
 from word_mcp.history import ChangeStack
-from word_mcp.operations import check_format_mode, check_formatting_keys, gate_delete, gate_range, note_span
+from word_mcp.operations import (
+    check_expect,
+    check_format_mode,
+    check_formatting_keys,
+    gate_delete,
+    gate_range,
+    inspect_removal,
+    note_span,
+)
 
 
 def edit_text(
@@ -19,6 +28,7 @@ def edit_text(
     formatting: dict | None = None,
     confirm: bool = False,
     tracked: bool | None = None,
+    expect: str | None = None,
 ) -> dict:
     check_format_mode(format_mode)
     check_formatting_keys(formatting)
@@ -26,29 +36,41 @@ def edit_text(
     session.require_writable()
     match = resolve(session, spec)
     rng = match.handle
+    check_expect(session, rng, expect)
 
+    before = str(session.guard(lambda: rng.Text))
+    if action == "insert" and position == "replace":
+        # Same write as action="replace"; route it through the same guards.
+        removed = inspect_removal(session, rng, confirm)
+        gate_delete(before, confirm)
+        return _replace(
+            session, stack, doc, rng, text, before, format_mode, formatting,
+            match.container, tracked, removed,
+        )
     if action == "insert":
         gate_range(len(text), confirm)
         return _insert(
-            session, stack, doc, rng, text, position, format_mode, formatting, match.container,
-            tracked,
+            session, stack, doc, rng, text, position, format_mode, formatting,
+            match.container, tracked,
         )
-    before = str(session.guard(lambda: rng.Text))
     if action == "replace":
+        removed = inspect_removal(session, rng, confirm)
         gate_delete(before, confirm)
         return _replace(
-            session, stack, doc, rng, text, before, format_mode, formatting, match.container,
-            tracked,
+            session, stack, doc, rng, text, before, format_mode, formatting,
+            match.container, tracked, removed,
         )
     if action == "delete":
+        removed = inspect_removal(session, rng, confirm)
         gate_delete(before, confirm)
         session.guard(lambda: rng.Delete())
         change = stack.record(
-            "text", f"delete {len(before)} chars", rng, container=match.container, text_before=before
+            "text", f"delete {len(before)} chars", rng, container=match.container,
+            text_before=before, text_after="",
         )
         note_span(session, rng, match.container)
         session.note_result_range(rng, match.container)
-        return _result(change, doc, tracked=tracked)
+        return {**_result(change, doc, tracked=tracked), "removed": removed}
     raise InvalidArgument(f"Unknown action {action!r}.", allowed=["insert", "replace", "delete"])
 
 
@@ -70,34 +92,30 @@ def _insert(
         note_span(session, inserted, container)
         session.note_result_range(inserted, container)
         change = stack.record(
-            "text", f"insert at {position}", inserted, container=container, text_before=""
+            "text", f"insert at {position}", inserted, container=container, text_before="",
+            text_after=str(session.guard(lambda: inserted.Text)),
         )
-    elif position == "replace":
-        before = str(session.guard(lambda: rng.Text))
-        session.guard(lambda: setattr(rng, "Text", text))
-        inserted = session.guard(lambda: rng.Duplicate)
-        change = stack.record(
-            "text", "insert at replace", inserted, container=container, text_before=before
-        )
-        note_span(session, inserted, container)
-        session.note_result_range(inserted, container)
     else:
-        raise InvalidArgument(f"Unknown position {position!r}.", allowed=["start", "end", "replace"])
+        raise InvalidArgument(f"Unknown position {position!r}.", allowed=["start", "end"])
     _apply_mode(session, inserted, style_before, format_mode, formatting)
     return _result(change, doc, style=style_before, tracked=tracked)
 
 
 def _replace(
-    session, stack, doc, rng, text, before, format_mode, formatting, container, tracked=None
+    session, stack, doc, rng, text, before, format_mode, formatting, container, tracked=None,
+    removed=None,
 ) -> dict:
     style_before = str(session.guard(lambda: rng.Paragraphs(1).Range.Style.NameLocal))
     session.guard(lambda: setattr(rng, "Text", text))
     fresh = session.guard(lambda: rng.Duplicate)
-    change = stack.record("text", "replace", fresh, container=container, text_before=before)
+    after = str(session.guard(lambda: fresh.Text))
+    change = stack.record(
+        "text", "replace", fresh, container=container, text_before=before, text_after=after,
+    )
     note_span(session, fresh, container)
     session.note_result_range(fresh, container)
     _apply_mode(session, fresh, style_before, format_mode, formatting)
-    return _result(change, doc, style=style_before, tracked=tracked)
+    return {**_result(change, doc, style=style_before, tracked=tracked), "removed": removed or {}}
 
 
 def _apply_mode(session, rng, style_before, format_mode, formatting) -> None:
@@ -220,6 +238,86 @@ def _capture(session, rng) -> dict:
     }
 
 
+MAX_REPLACE_ALL = 200
+
+
+def replace_all(
+    session,
+    pattern: str,
+    replacement: str,
+    container: str = "body",
+    match_case: bool = False,
+    whole_word: bool = False,
+    wildcards: bool = False,
+    expect_matches: int | None = None,
+    confirm: bool = False,
+    limit: int = 100,
+) -> dict:
+    """Replace every match, but only after counting and inspecting all of them.
+
+    Word's own ReplaceAll is unbounded and unconditional: it cannot tell the
+    caller how many matches it found, and it will destroy an image or a field
+    inside a match range. So the matches are collected first, the protected
+    ranges are inspected, and only then does one ReplaceAll run. A search that
+    exceeds `limit` is refused rather than silently truncated.
+    """
+    if not pattern:
+        raise InvalidArgument("pattern must not be empty.")
+    if not 1 <= limit <= MAX_REPLACE_ALL:
+        raise InvalidArgument(
+            f"limit must be 1..{MAX_REPLACE_ALL}.", limit=limit, max=MAX_REPLACE_ALL
+        )
+    # Imported here, not at module scope, so a test can patch the safety gate.
+    from word_mcp import inspect
+    from word_mcp.operations import inspect_removal
+    from word_mcp.session import story_range
+
+    doc = session.doc()
+    session.require_writable()
+    spec = TargetSpec(
+        text=pattern, container=container, match_case=match_case,
+        whole_word=whole_word, wildcards=wildcards,
+    )
+    # limit + 1 proves the search is bounded: one more match than allowed is
+    # enough to know the walk was cut short, and the count is what gets reported.
+    found = inspect.find_all(
+        session, spec, stop_after=limit + 1, max_matches=limit + 1
+    )
+    if len(found) > limit:
+        raise InvalidArgument(
+            "Too many matches for a bounded replace-all; narrow the target.",
+            found=len(found), max=limit,
+        )
+    if expect_matches is not None and len(found) != expect_matches:
+        raise ExpectMismatch(
+            "The match count changed since it was read; nothing was replaced.",
+            expected=expect_matches, actual=len(found),
+        )
+    for match in found:
+        inspect_removal(session, match.handle, confirm)
+
+    # No Replacement.ClearFormatting: with no replacement formatting, Word
+    # keeps the destination text's formatting, which is the safe default.
+    host = story_range(doc, container)
+    find = session.guard(lambda: host.Find)
+    session.guard(lambda: setattr(find, "Text", pattern))
+    session.guard(lambda: setattr(find.Replacement, "Text", replacement))
+    session.guard(lambda: setattr(find, "MatchCase", match_case))
+    session.guard(lambda: setattr(find, "MatchWholeWord", whole_word))
+    session.guard(lambda: setattr(find, "MatchWildcards", wildcards))
+    session.guard(lambda: setattr(find, "Forward", True))
+    session.guard(lambda: setattr(find, "Wrap", 1))  # wdFindContinue
+    session.guard(lambda: find.Execute(Replace=2))  # wdReplaceAll
+    residual = len(inspect.find_all(session, spec, stop_after=1))
+    return {
+        "pattern": pattern, "replacement": replacement,
+        "replaced": len(found), "residual_matches": residual,
+        "bounded_by": limit,
+        "formatting": "Word keeps the destination text's formatting unless the replacement sets Format.",
+        "verified": residual == 0,
+    }
+
+
 def apply_edits(session, stack, edits: list[dict], resolve, confirm: bool = False) -> dict:
     """Apply several text edits in one call. Stops at the first failure.
 
@@ -241,6 +339,7 @@ def apply_edits(session, stack, edits: list[dict], resolve, confirm: bool = Fals
                 formatting=edit.get("formatting"),
                 confirm=edit.get("confirm", confirm),
                 tracked=tracked,
+                expect=edit.get("expect"),
             )
         except WordMcpError as exc:
             return {

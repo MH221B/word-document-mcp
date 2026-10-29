@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, TypeVar
@@ -12,6 +14,7 @@ import win32com.client
 from pythoncom import com_error
 
 from word_mcp.docindex import StructureIndex
+from word_mcp.worker import ComWorker
 from word_mcp.addressing import split_container
 from word_mcp.errors import (
     DocumentAmbiguous,
@@ -36,6 +39,9 @@ MACRO_RETRY_SECONDS = 30.0
 # Word's automation server is gone, still starting, or not registered.
 DEAD_SERVER_CODES = (-2147023174, -2146959355, -2147221021, -2147221164)
 
+WORKER_TIMEOUT_SECONDS = CALL_TIMEOUT_SECONDS + 5.0
+OPERATION_TIMEOUT_SECONDS = 300.0
+
 
 @dataclass
 class DocumentInfo:
@@ -43,6 +49,16 @@ class DocumentInfo:
     path: str
     read_only: bool
     protected: bool
+
+
+def _on_worker(method):
+    """Marshal a session entry point onto the COM thread."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        return self._call(lambda: method(self, *args, **kwargs))
+
+    return wrapper
 
 
 class ComWordSession:
@@ -61,6 +77,10 @@ class ComWordSession:
         self._result_range: tuple | None = None
         self._effect = "structure"
         self._validated = False
+        self._worker: ComWorker | None = None
+        self._worker_lock = threading.Lock()
+        self._undo_open = False
+        self._context_baseline: tuple[str, list[str]] | None = None
 
     # -- connection ---------------------------------------------------------
 
@@ -77,6 +97,7 @@ class ComWordSession:
         answers with "RPC server is unavailable", so the whole probe is retried
         before giving up.
         """
+        self._require_worker()
         pythoncom.CoInitialize()
         last_error: BaseException | None = None
         for _ in range(LOOKUP_ATTEMPTS):
@@ -144,10 +165,12 @@ class ComWordSession:
 
     def app(self) -> Any:
         """The pinned document's application, or the most prominent one."""
+        self._require_worker()
         if self._doc is not None:
             return self._doc.Application
         return self.applications()[0]
 
+    @_on_worker
     def documents(self) -> list[DocumentInfo]:
         infos: list[DocumentInfo] = []
         seen: set[str] = set()
@@ -159,6 +182,7 @@ class ComWordSession:
                     infos.append(info)
         return infos
 
+    @_on_worker
     def pin(self, key: str) -> DocumentInfo:
         matches: list[tuple[Any, DocumentInfo]] = []
         open_names: list[str] = []
@@ -185,6 +209,7 @@ class ComWordSession:
         self._macro_retry_after = 0.0
         return self._info
 
+    @_on_worker
     def unpin(self) -> None:
         self._doc = None
         self._info = None
@@ -204,6 +229,7 @@ class ComWordSession:
         self._validated = False
 
     def doc(self) -> Any:
+        self._require_worker()
         if self._doc is None:
             raise DocumentNotFound("No document is pinned. Call connect_document.")
         if not self._validated:
@@ -220,6 +246,7 @@ class ComWordSession:
                 )
         return self._doc
 
+    @_on_worker
     def require_writable(self) -> None:
         """Raise unless the pinned document can be edited.
 
@@ -237,6 +264,7 @@ class ComWordSession:
                 protection_type=int(self.guard(lambda: self._doc.ProtectionType)),
             )
 
+    @_on_worker
     def index(self) -> StructureIndex:
         """The structure index for the pinned document.
 
@@ -256,6 +284,7 @@ class ComWordSession:
         self._index = None
         self._inventory = None
 
+    @_on_worker
     def peek_index(self) -> StructureIndex | None:
         """The cached index if it still matches the document. Never builds."""
         index = self._index
@@ -275,6 +304,35 @@ class ComWordSession:
         """Cache the inventory, or clear it with None."""
         self._inventory = payload
 
+    # -- context baseline ---------------------------------------------------
+
+    def context_baseline(self):
+        return self._context_baseline
+
+    def set_context_baseline(self, value) -> None:
+        self._context_baseline = value
+
+    def reset_context_baseline(self) -> None:
+        self._context_baseline = None
+
+    def advance_context_baseline(self) -> None:
+        """Move the baseline past an agent edit, without failing the write.
+
+        Called from `mutate` after the index settles, so the next
+        `document_changes` reports what the user did rather than replaying the
+        agent's own edit. A snapshot that cannot be taken clears the baseline
+        instead of failing a write that already happened.
+        """
+        if self._context_baseline is None:
+            return
+        try:
+            from word_mcp.context import snapshot
+
+            self._context_baseline = snapshot(self)
+        except Exception:
+            self._context_baseline = None
+
+    @_on_worker
     def macro_available(self) -> bool:
         """Whether the batched VBA scan may run. Probed once, then cached.
 
@@ -301,6 +359,7 @@ class ComWordSession:
             return False
         return self._macro_ok
 
+    @_on_worker
     def drop_macro(self) -> None:
         """Disable the macro path after a confirmed denial."""
         self._macro_ok = False
@@ -320,6 +379,7 @@ class ComWordSession:
             file=sys.stderr,
         )
 
+    @_on_worker
     def begin_change(self, effect: str = "structure") -> None:
         """Snapshot the length, so a mutation can be described to the index.
 
@@ -365,6 +425,33 @@ class ComWordSession:
         self._result_range = None
         return out
 
+    def begin_undo(self, label: str = "word-mcp") -> bool:
+        """Open one Word undo record for a compound write. False when unsupported."""
+        if self._undo_open:
+            return True
+        try:
+            self.guard(lambda: self.app().UndoRecord.StartCustomRecord(label))
+        except Exception:
+            # UndoRecord is missing on some builds and dispatchable failures are not
+            # always WordMcpError; either way the write itself must still proceed.
+            self._undo_open = False
+            return False
+        self._undo_open = True
+        return True
+
+    def end_undo(self, opened: bool) -> bool:
+        """Close the record. False means Word left the steps ungrouped."""
+        if not opened or not self._undo_open:
+            self._undo_open = False
+            return False
+        self._undo_open = False
+        try:
+            self.guard(lambda: self.app().UndoRecord.EndCustomRecord())
+            return True
+        except Exception:
+            return False
+
+    @_on_worker
     def settle_index(self) -> None:
         """Patch the cached index if the recorded change verifies, else drop it.
 
@@ -420,10 +507,52 @@ class ComWordSession:
             return
         index.refresh_span(self, doc, start, end)
 
+    # -- worker -------------------------------------------------------------
+
+    def _com(self) -> ComWorker:
+        with self._worker_lock:
+            if self._worker is None:
+                self._worker = ComWorker()
+            return self._worker
+
+    def _call(self, fn: Callable[[], T], timeout: float | None = None) -> T:
+        """Run on the worker, or inline when already on it (no nested enqueue)."""
+        worker = self._com()
+        if threading.get_ident() == worker.ident():
+            return fn()
+        return worker.call(fn, WORKER_TIMEOUT_SECONDS if timeout is None else timeout)
+
+    def _require_worker(self) -> None:
+        """Refuse to hand a live Word proxy to a non-worker caller.
+
+        Never starts the worker: with no worker there is nowhere the caller
+        could legitimately be, so the answer is always no.
+        """
+        worker = self._worker
+        if worker is None or threading.get_ident() != worker.ident():
+            raise InvalidArgument(
+                "COM access must run on the worker; wrap the operation in "
+                "session.call_operation()."
+            )
+
+    def call_operation(self, fn: Callable[[], T]) -> T:
+        """Run a whole tool operation on the worker.
+
+        Entering the worker once per tool call means the document and application
+        proxies are created, used and dropped on the STA thread. `guard` then runs
+        inline for every COM read inside the operation. Only plain results leave
+        this method. The operation deadline is much longer than a single COM call:
+        a large outline legitimately takes tens of seconds.
+        """
+        return self._call(fn, OPERATION_TIMEOUT_SECONDS)
+
     # -- guard --------------------------------------------------------------
 
     def guard(self, fn: Callable[[], T]) -> T:
-        """Run a COM call, retrying while Word reports itself busy."""
+        """Run a COM call on the worker, retrying while Word reports busy."""
+        return self._call(lambda: self._guard(fn))
+
+    def _guard(self, fn: Callable[[], T]) -> T:
         deadline: float | None = None
         while True:
             try:

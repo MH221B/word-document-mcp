@@ -1,6 +1,13 @@
 """Shared validation for the operation modules."""
 
-from word_mcp.errors import ConfirmationRequired, InvalidArgument, TargetNotFound
+from word_mcp.addressing import normalise
+from word_mcp.errors import (
+    ConfirmationRequired,
+    ContentLossRefused,
+    ExpectMismatch,
+    InvalidArgument,
+    TargetNotFound,
+)
 
 DELETE_PARA_THRESHOLD = 1
 DELETE_CHAR_THRESHOLD = 500
@@ -113,3 +120,78 @@ def note_span(session, rng, container: str = "body") -> None:
         int(session.guard(lambda: rng.End)),
         container,
     )
+
+
+PROTECTED_COLLECTIONS = ("InlineShapes", "ShapeRange", "Comments", "Tables", "Fields")
+SECTION_BREAK = "\x0c"
+
+
+def story_text(value: str) -> str:
+    """Word story text with paragraph, cell and section terminators normalised.
+
+    A cell's `Range.Text` ends with `\r\x07`; the caller's `expect` almost never
+    contains those markers. Treating them as plain whitespace is what makes a
+    cell precondition usable.
+    """
+    return normalise(value.replace("\r", "\n").replace("\x07", "\n").replace("\x0c", "\n"))
+
+
+def check_expect(session, rng, expect: str | None) -> None:
+    """Refuse a write when the target no longer holds the text the caller saw.
+
+    Tokens survive text movement by design, so a token alone cannot prove the
+    content is the content the caller meant.
+    """
+    if expect is None:
+        return
+
+    actual = str(session.guard(lambda: rng.Text))
+    if story_text(actual) != story_text(expect):
+        raise ExpectMismatch(
+            "The target text changed since it was read; nothing was written.",
+            expected=expect[:200],
+            actual=actual[:200],
+        )
+
+
+def _count(session, fn) -> int:
+    """A collection count, or 0 where Word does not expose it for this range."""
+    try:
+        return int(session.guard(fn))
+    except Exception:
+        return 0
+
+
+def inspect_removal(session, rng, confirm: bool = False) -> dict:
+    """What deleting this range would destroy, and whether that needs consent.
+
+    A text revert cannot restore an image, comment, table, field or section
+    break, so those need an explicit confirm. A section break is refused even
+    with confirm: deleting it merges two sections and there is no local tool
+    that restores the page setup.
+    """
+    text = str(session.guard(lambda: rng.Text))
+    found = {
+        "characters": len(text),
+        "paragraphs": text.count("\r"),
+        "images": _count(session, lambda: rng.InlineShapes.Count)
+        + _count(session, lambda: rng.ShapeRange.Count),
+        "comments": _count(session, lambda: rng.Comments.Count),
+        "tables": _count(session, lambda: rng.Tables.Count),
+        "fields": _count(session, lambda: rng.Fields.Count),
+        "section_breaks": text.count(SECTION_BREAK),
+    }
+    if found["section_breaks"]:
+        raise ContentLossRefused(
+            "This range contains a section break. Section breaks are never "
+            "removed implicitly; edit inside the section instead.",
+            **found,
+        )
+    protected = found["images"] + found["comments"] + found["tables"] + found["fields"]
+    if protected and not confirm:
+        raise ContentLossRefused(
+            "This range contains content that a text revert cannot restore. "
+            "Pass confirm=true to delete it.",
+            **found,
+        )
+    return found

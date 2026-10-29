@@ -20,6 +20,7 @@ def manage_style(
     based_on: str = "",
     formatting: dict | None = None,
     confirm: bool = False,
+    template_path: str = "",
 ) -> dict:
     if action == "list":
         # Reuse the style inventory inspect_document already builds and caches.
@@ -31,6 +32,16 @@ def manage_style(
                 for s in inspect.inspect_document(session)["styles"]
             ]
         }
+
+    if action == "roles":
+        from word_mcp.sections import house_styles
+
+        return {"roles": house_styles(session).describe()}
+
+    if action == "copy_from_template":
+        from word_mcp.sections import copy_styles
+
+        return copy_styles(session, template_path, confirm)
 
     session.require_writable()
     doc = session.doc()
@@ -65,7 +76,11 @@ def manage_style(
         return {"operation_id": change.op_id, "applied": name, "previous": before}
 
     raise InvalidArgument(
-        f"Unknown action {action!r}.", allowed=["list", "create", "update", "delete", "apply"]
+        f"Unknown action {action!r}.",
+        allowed=[
+            "list", "create", "update", "delete", "apply", "roles",
+            "copy_from_template",
+        ],
     )
 
 

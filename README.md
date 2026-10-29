@@ -54,9 +54,13 @@ connect_document        pin one open document
                         properties
   find_text             search for text, and get candidate tokens
   read_range            read a target, optionally with its formatting
+  read_tables           every table, or one, as a 2-D cell matrix
   get_formatting        font and paragraph values, and deviations_from_style
+  set_cell              write one table cell, guarded by `expect`
   edit_text             insert, replace, or delete, then report the new range as
                         `at`
+  insert_markdown       Markdown at a target, a section end, or the cursor
+  replace_section       replace one heading's body, guarded by confirm
   revert_change         undo the newest change
 ```
 
@@ -95,7 +99,8 @@ index kept, inventory re-read
 both caches re-read
   edit_page_layout page_setup
   apply_edits with two or more edits
-  insert_ooxml, edit_table, edit_fields, manage_style
+  insert_ooxml, insert_markdown, replace_section, edit_table, set_cell,
+  edit_fields, manage_style
 ```
 
 An edit that can describe the span it changed patches the index in place. An edit
@@ -173,6 +178,14 @@ Each item below was checked against the sample document.
   argument is not reachable from a container, so a container always means the
   primary header or footer. `edit_page_layout("header_footer", which="first_page")`
   writes a first-page header that no container can read back.
+- `read_tables` places a merged cell once, at Word's own origin, reports the
+  grid positions Word will not address as `merged_positions`, and returns an
+  empty string there. A row, column, sort, shading, or column-width action on a
+  table with merged cells is refused with `merged_positions`, because Word does
+  not expose every grid position after a merge. `delete_table` and every row or
+  column deletion call the removal guard, so they need `confirm=true`; a row or
+  column range always includes its containing table, which the guard reports as
+  `tables: 1`.
 - Only the newest change reverts, in reverse order, and only a change that reports
   an `operation_id` is recorded. These tools report one: `edit_text`,
   `format_text`, `manage_style("apply")`, `insert_ooxml`, and each entry of

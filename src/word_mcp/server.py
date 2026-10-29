@@ -7,11 +7,12 @@ from typing import Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
 
-from word_mcp import inspect
+from word_mcp import context, inspect, media
 from word_mcp.errors import WordMcpError
 from word_mcp.history import ChangeStack
 from word_mcp.operations import content as content_ops
 from word_mcp.operations import document as document_ops
+from word_mcp.operations import markdown as markdown_ops
 from word_mcp.operations import ooxml as ooxml_ops
 from word_mcp.operations import review as review_ops
 from word_mcp.operations import structure as structure_ops
@@ -28,38 +29,75 @@ def tool_error(exc: WordMcpError) -> str:
     return json.dumps({"error": exc.to_dict()}, indent=2)
 
 
+def _request(fn: Callable[[], Any]) -> Any:
+    """One entry point for a tool call: worker and begin_call."""
+    def operation():
+        SESSION.begin_call()
+        return fn()
+
+    return SESSION.call_operation(operation)
+
+
 def run(fn: Callable[[], Any]) -> str:
     """Call an operation, turning domain errors into tool output."""
-    SESSION.begin_call()
     try:
-        return json.dumps(fn(), indent=2, default=str)
+        return json.dumps(_request(fn), indent=2, default=str)
     except WordMcpError as exc:
         return tool_error(exc)
 
 
-def mutate(fn: Callable[[], Any], effect: str = "structure") -> str:
+def _close_undo(opened: bool) -> bool:
+    """Close the record without turning a write error into a teardown error."""
+    try:
+        return SESSION.end_undo(opened)
+    except Exception:
+        return False
+
+
+def mutate(fn: Callable[[], Any], effect: str = "structure", label: str = "word-mcp") -> str:
     """Call a mutating operation, settle the index, then attach `at`.
 
     `effect` says what the mutation can touch, so an edit that moves no
     characters keeps the cached index and inventory. A failed operation still
     drops the index.
+
+    The whole mutation, including the undo record, the write, `settle_index` and
+    the `at` label, is one worker job: a transport-thread lock would deadlock the
+    tools `batch_edit` runs on that same worker. `undo_grouped` reports whether
+    Word actually grouped the write, so a caller never reads a degraded undo
+    state as success.
     """
-    SESSION.begin_call()
-    SESSION.begin_change(effect)
+    def operation():
+        SESSION.begin_call()
+        SESSION.begin_change(effect)
+        opened = SESSION.begin_undo(label)
+        try:
+            out = fn()
+        except WordMcpError:
+            SESSION.invalidate_index()
+            _close_undo(opened)
+            raise
+        except BaseException:
+            _close_undo(opened)
+            raise
+        grouped = _close_undo(opened)
+        SESSION.settle_index()
+        SESSION.advance_context_baseline()
+        stash = SESSION.take_result_range()
+        if stash is not None and not out.get("error"):
+            handle, container = stash
+            try:
+                out["at"] = inspect.anchor(SESSION, handle, container).describe()
+            except WordMcpError:
+                pass
+        out["undo_grouped"] = bool(grouped)
+        return out
+
     try:
-        out = fn()
+        return json.dumps(SESSION.call_operation(operation), indent=2, default=str)
     except WordMcpError as exc:
         SESSION.invalidate_index()
         return tool_error(exc)
-    SESSION.settle_index()
-    stash = SESSION.take_result_range()
-    if stash is not None and not out.get("error"):
-        handle, container = stash
-        try:
-            out["at"] = inspect.anchor(SESSION, handle, container).describe()
-        except WordMcpError:
-            pass
-    return json.dumps(out, indent=2, default=str)
 
 
 @mcp.tool()
@@ -77,6 +115,7 @@ def connect_document(path_or_name: str) -> str:
         info = SESSION.pin(path_or_name)
         inspect.TOKENS.clear()
         HISTORY.clear()
+        SESSION.reset_context_baseline()
         return {"pinned": info.__dict__, "read_only": info.read_only}
     return run(go)
 
@@ -88,6 +127,7 @@ def disconnect_document() -> str:
         SESSION.unpin()
         inspect.TOKENS.clear()
         HISTORY.clear()
+        SESSION.reset_context_baseline()
         return {"pinned": None}
     return run(go)
 
@@ -111,6 +151,40 @@ def get_formatting(target: dict) -> str:
 
 
 @mcp.tool()
+def document_context(
+    mode: Literal["markdown", "text"] = "markdown",
+    max_chars: int = 60_000,
+    cursor: int = 0,
+    include_tables: bool = True,
+    include_images: bool = True,
+) -> str:
+    """Whole document as numbered Markdown or plain text, bounded by max_chars and cursor."""
+    return run(lambda: context.document_context(
+        SESSION, mode=mode, max_chars=max_chars, cursor=cursor,
+        include_tables=include_tables, include_images=include_images,
+    ))
+
+
+@mcp.tool()
+def read_paragraphs(
+    start: int = 1,
+    end: int | None = None,
+    with_styles: bool = False,
+    in_tables: bool = False,
+) -> str:
+    """Read a 1-based paragraph range, optionally with styles and table cells."""
+    return run(lambda: context.read_paragraphs(
+        SESSION, start=start, end=end, with_styles=with_styles, in_tables=in_tables,
+    ))
+
+
+@mcp.tool()
+def document_changes() -> str:
+    """Paragraph changes since the last context or changes read."""
+    return run(lambda: context.document_changes(SESSION))
+
+
+@mcp.tool()
 def find_text(
     text: str,
     container: str = "body",
@@ -119,25 +193,36 @@ def find_text(
     wildcards: bool = False,
     match_case: bool = False,
     limit: int = 20,
+    whole_word: bool = False,
 ) -> str:
-    """Find every match with its context. Never guesses; returns candidates."""
+    """Find matches with context. limit is 1-50; never guesses."""
     def go():
+        limit_value = inspect.check_find_limit(limit)
         spec = inspect.TargetSpec.from_dict({
             "text": text, "container": container, "heading_path": heading_path,
             "style": style, "wildcards": wildcards, "match_case": match_case,
+            "whole_word": whole_word,
         })
-        norm = inspect.normalise(text)
-        # The heading_path filter runs after the search, so only bound the walk
-        # when there is no filter to apply.
-        stop = None if heading_path else limit
+        stop = None if heading_path else limit_value
         out = []
         for match in inspect.find_all(SESSION, spec, stop_after=stop):
             if heading_path and heading_path not in (match.heading_path or ""):
                 continue
-            out.append({**match.describe(), "matched": norm in inspect.normalise(match.text)})
-            if len(out) >= limit:
+            out.append({
+                **match.describe(),
+                # 1-based, the same numbering as document_context/read_paragraphs;
+                # paragraph_index stays for callers written against the old shape.
+                "paragraph": match.paragraph_index + 1 if match.paragraph_index >= 0 else 0,
+                "matched": inspect.text_matches(text, match.text, match_case),
+            })
+            if len(out) >= limit_value:
                 break
-        return {"searched": text, "container": container, "matches": out}
+        return {
+            "searched": text, "container": container,
+            "match_case": match_case, "whole_word": whole_word,
+            "limit": limit_value, "limit_max": inspect.FIND_MAX_LIMIT,
+            "matches": out,
+        }
     return run(go)
 
 
@@ -162,19 +247,41 @@ def edit_text(
     format_mode: Literal["inherit", "style_only", "explicit"] = "inherit",
     formatting: dict | None = None,
     confirm: bool = False,
+    expect: str | None = None,
 ) -> str:
     """Insert, replace, or delete text at a target.
 
     action is insert, replace, or delete; position is start, end, or replace;
-    format_mode is inherit, style_only, or explicit.
+    format_mode is inherit, style_only, or explicit. Pass expect with the text
+    you last read there: a mismatch refuses the write.
     """
     def go():
         return text_ops.edit_text(
             SESSION, HISTORY, inspect.TargetSpec.from_dict(target), inspect.resolve,
             action=action, text=text, position=position, format_mode=format_mode,
-            formatting=formatting, confirm=confirm,
+            formatting=formatting, confirm=confirm, expect=expect,
         )
     return mutate(go)
+
+
+@mcp.tool()
+def replace_all(
+    pattern: str,
+    replacement: str = "",
+    container: str = "body",
+    match_case: bool = False,
+    whole_word: bool = False,
+    wildcards: bool = False,
+    expect_matches: int | None = None,
+    confirm: bool = False,
+    limit: int = 100,
+) -> str:
+    """Replace all matches, bounded and counted. Refuses protected ranges."""
+    return mutate(lambda: text_ops.replace_all(
+        SESSION, pattern, replacement, container=container, match_case=match_case,
+        whole_word=whole_word, wildcards=wildcards,
+        expect_matches=expect_matches, confirm=confirm, limit=limit,
+    ), label="replace_all")
 
 
 @mcp.tool()
@@ -225,21 +332,26 @@ def set_document_properties(properties: dict) -> str:
 
 @mcp.tool()
 def manage_style(
-    action: Literal["list", "create", "update", "delete", "apply"],
+    action: Literal[
+        "list", "create", "update", "delete", "apply", "roles",
+        "copy_from_template",
+    ],
     target: dict | None = None,
     name: str = "",
     based_on: str = "",
     formatting: dict | None = None,
     confirm: bool = False,
+    template_path: str = "",
 ) -> str:
-    """List, create, update, delete, or apply a style."""
+    """List, inspect roles, copy from a template, create, update, delete, or apply a style."""
     def go():
         spec = inspect.TargetSpec.from_dict(target) if target else None
         return style_ops.manage_style(
             SESSION, HISTORY, inspect.resolve, action=action, spec=spec, name=name,
             based_on=based_on, formatting=formatting, confirm=confirm,
+            template_path=template_path,
         )
-    return run(go) if action == "list" else mutate(go)
+    return run(go) if action in ("list", "roles") else mutate(go)
 
 
 @mcp.tool()
@@ -262,10 +374,33 @@ def manage_list(
 
 
 @mcp.tool()
+def read_tables(table_index: int | None = None) -> str:
+    """Read every table, or one, as a 2-D cell matrix."""
+    return run(lambda: structure_ops.read_tables(SESSION, table_index))
+
+
+@mcp.tool()
+def set_cell(
+    table_index: int = 1,
+    row: int = 1,
+    column: int = 1,
+    text: str = "",
+    expect: str | None = None,
+) -> str:
+    """Write one table cell, refusing when `expect` no longer matches."""
+    return mutate(lambda: structure_ops.set_cell(
+        SESSION, table_index, row, column, text, expect=expect,
+    ), label="set_cell")
+
+
+@mcp.tool()
 def edit_table(
     action: Literal[
         "insert", "add_rows", "add_columns", "delete_row", "delete_column",
-        "merge_cells", "split_cell", "format_cell", "style", "header_row", "caption",
+        "delete_rows", "delete_columns", "merge_cells", "split_cell",
+        "format_cell", "fill", "sort", "width", "shading", "alignment",
+        "bold", "autofit", "borders", "delete_table", "style", "header_row",
+        "caption",
     ],
     target: dict | None = None,
     table_index: int = 1,
@@ -279,15 +414,36 @@ def edit_table(
     title: str = "",
     position: str = "below",
     confirm: bool = False,
+    row_end: int | None = None,
+    column_end: int | None = None,
+    value: str = "",
+    shading: str = "",
+    sort_order: str = "ascending",
+    width: float | None = None,
+    alignment: str = "",
+    bold: bool | None = None,
+    autofit: str = "",
+    borders: str = "",
+    header: bool = False,
+    style: str = "",
+    placement: str = "after",
+    heading: str = "",
+    heading_path: str = "",
+    expect: str | None = None,
 ) -> str:
-    """Insert or edit a table, including captions."""
+    """Insert or edit a table, including formatting, fill, sort and deletion."""
     def go():
         spec = inspect.TargetSpec.from_dict(target) if target else None
         return structure_ops.edit_table(
             SESSION, HISTORY, inspect.resolve, action=action, spec=spec,
             table_index=table_index, row=row, column=column, rows=rows,
             columns=columns, values=values, formatting=formatting, label=label,
-            title=title, position=position, confirm=confirm,
+            title=title, position=position, confirm=confirm, row_end=row_end,
+            column_end=column_end, value=value, shading=shading,
+            sort_order=sort_order, width=width, alignment=alignment, bold=bold,
+            autofit=autofit, borders=borders, header=header, style=style,
+            placement=placement, heading=heading, heading_path=heading_path,
+            expect=expect,
         )
     return mutate(go)
 
@@ -340,8 +496,32 @@ def edit_fields(
 
 
 @mcp.tool()
+def document_images() -> str:
+    """Every inline and floating image, numbered from 1, with alt text and size."""
+    return run(lambda: media.document_images(SESSION))
+
+
+@mcp.tool()
+def get_image(image_index: int = 1, image_id: str = "") -> str:
+    """One image's bytes as base64, by index or stable image_id."""
+    return run(lambda: media.image_payload(
+        SESSION, media.find_image(SESSION, image_index or None, image_id)
+    ))
+
+
+@mcp.tool()
+def page_image(page: int = 1, dpi: int = 96) -> str:
+    """Render page 1-10 as a PNG at 48-200 dpi, within a 12,000,000 pixel budget.
+
+    Needs the `images` extra and a build whose clipboard copy Pillow can read;
+    otherwise it returns unsupported_on_this_build or missing_extra.
+    """
+    return run(lambda: media.page_image(SESSION, page=page, dpi=dpi))
+
+
+@mcp.tool()
 def edit_media(
-    action: Literal["insert", "size", "wrap", "caption"],
+    action: Literal["insert", "size", "wrap", "caption", "alt", "replace"],
     target: dict | None = None,
     image_index: int = 1,
     path: str = "",
@@ -351,16 +531,23 @@ def edit_media(
     label: str = "Figure",
     title: str = "",
     position: str = "below",
+    image_id: str = "",
+    alt: str = "",
+    text: str = "",
+    data: str = "",
+    expect: str | None = None,
+    confirm: bool = False,
 ) -> str:
-    """Insert an image, size it, set wrapping, or add a caption."""
+    """Insert, size, wrap, caption, set alt text, or replace an image."""
     def go():
         spec = inspect.TargetSpec.from_dict(target) if target else None
         return content_ops.edit_media(
             SESSION, inspect.resolve, action=action, spec=spec, image_index=image_index,
             path=path, width=width, height=height, wrap=wrap, label=label, title=title,
-            position=position,
+            position=position, image_id=image_id, alt=alt, text=text, data=data,
+            expect=expect, confirm=confirm,
         )
-    effect = "none" if action in ("size", "wrap") else "structure"
+    effect = "none" if action in ("size", "wrap", "alt") else "structure"
     return mutate(go, effect=effect)
 
 
@@ -448,3 +635,41 @@ def insert_ooxml(target: dict, ooxml: str, confirm: bool = False) -> str:
             SESSION, HISTORY, inspect.resolve, inspect.TargetSpec.from_dict(target), ooxml, confirm=confirm
         )
     return mutate(go)
+
+
+@mcp.tool()
+def insert_markdown(
+    target: dict | None = None,
+    markdown_text: str = "",
+    placement: Literal["before", "after", "section_end", "cursor"] = "after",
+    heading: str = "",
+    heading_path: str = "",
+    confirm: bool = False,
+) -> str:
+    """Insert Markdown at a target, a section end, or the Word cursor."""
+    def go():
+        spec = inspect.TargetSpec.from_dict(target) if target else None
+        return markdown_ops.insert_markdown(
+            SESSION, inspect.resolve, spec, markdown_text, placement=placement,
+            heading=heading or None, heading_path=heading_path or None,
+            confirm=confirm,
+        )
+    return mutate(go, label="insert_markdown")
+
+
+@mcp.tool()
+def replace_section(
+    heading: str = "",
+    heading_path: str = "",
+    markdown_text: str = "",
+    expect: str | None = None,
+    confirm: bool = False,
+    replace_heading: bool = False,
+) -> str:
+    """Replace one heading section's body; the heading and section breaks survive."""
+    def go():
+        return markdown_ops.replace_section(
+            SESSION, heading or None, heading_path or None, markdown_text,
+            expect=expect, confirm=confirm, replace_heading=replace_heading,
+        )
+    return mutate(go, label="replace_section")

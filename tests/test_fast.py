@@ -134,6 +134,9 @@ def test_registered_tools_match_the_documented_set():
         "revert_change", "save_document", "set_document_properties", "manage_style",
         "manage_list", "edit_table", "edit_page_layout", "edit_fields", "edit_media",
         "edit_links", "edit_content_controls", "edit_annotations", "insert_ooxml",
+        "insert_markdown", "replace_section", "read_tables", "set_cell",
+        "replace_all", "document_context", "read_paragraphs", "document_changes",
+        "document_images", "get_image", "page_image",
     }
     assert names == expected
 
@@ -272,15 +275,16 @@ def test_doc_validates_once_per_call():
 
     # Two doc() calls in one tool call cost one FullName read.
     session.begin_call()
-    assert session.doc() is session._doc
-    assert session.doc() is session._doc
+    first, second = session.call_operation(lambda: (session.doc(), session.doc()))
+    assert first is session._doc
+    assert second is session._doc
     assert reads["n"] == 1
 
     # A renamed document still fails the first doc() of the next call.
     session._doc.FullName = "C:/tmp/b.docx"
     session.begin_call()
     with pytest.raises(DocumentNotFound):
-        session.doc()
+        session.call_operation(lambda: session.doc())
 
 
 def test_doc_raises_when_unpinned():
@@ -290,7 +294,7 @@ def test_doc_raises_when_unpinned():
     session = session_mod.ComWordSession()
     session.begin_call()
     with pytest.raises(DocumentNotFound):
-        session.doc()
+        session.call_operation(lambda: session.doc())
 
 
 def test_split_container_defaults_to_section_one():
@@ -372,14 +376,14 @@ def test_settle_keeps_the_index_for_a_non_body_change():
     session.begin_change("structure")
     session._end_before = 100
     session.note_change(0, 7, container="header:2")
-    session._settle()
+    session.call_operation(session._settle)
     assert session._index is index, "a header change dropped the body index"
 
     # A body change whose pre-edit fingerprint is stale still drops it.
     session.begin_change("structure")
     session._end_before = 999
     session.note_change(0, 7, container="body")
-    session._settle()
+    session.call_operation(session._settle)
     assert session._index is None
 
 def test_peek_index_never_builds_and_drops_a_stale_index(monkeypatch):
@@ -421,10 +425,22 @@ def test_at_is_best_effort(monkeypatch):
         def begin_call(self):
             pass
 
+        def call_operation(self, fn):
+            return fn()
+
+        def begin_undo(self, label="word-mcp"):
+            return True
+
+        def end_undo(self, opened):
+            return True
+
         def begin_change(self, effect="structure"):
             pass
 
         def settle_index(self):
+            pass
+
+        def advance_context_baseline(self):
             pass
 
         def take_result_range(self):
