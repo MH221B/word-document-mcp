@@ -32,6 +32,11 @@ def edit_text(
 ) -> dict:
     check_format_mode(format_mode)
     check_formatting_keys(formatting)
+    # Refuse before the write, not inside _apply_mode after it: a missing
+    # formatting dict is a caller error, and invalid_argument makes mutate treat
+    # a real write as a pre-write refusal.
+    if format_mode == "explicit" and not formatting:
+        raise InvalidArgument("format_mode='explicit' needs a formatting dict.")
     doc = session.doc()
     session.require_writable()
     match = resolve(session, spec)
@@ -175,6 +180,10 @@ def format_text(
     source: dict | None = None,
     confirm: bool = False,
 ) -> dict:
+    # Validate the whole formatting request before resolving or recording it:
+    # apply_font raises on the first unknown key, which would otherwise leave a
+    # partial format and a history entry behind.
+    check_formatting_keys(formatting)
     doc = session.doc()
     session.require_writable()
     match = resolve(session, spec)
@@ -281,40 +290,56 @@ def replace_all(
     # limit + 1 proves the search is bounded: one more match than allowed is
     # enough to know the walk was cut short, and the count is what gets reported.
     found = inspect.find_all(
-        session, spec, stop_after=limit + 1, max_matches=limit + 1
+        session, spec, stop_after=limit + 1, max_matches=limit + 1,
+        mint_tokens=False,
     )
-    if len(found) > limit:
+    matched = len(found)
+    if matched > limit:
         raise InvalidArgument(
             "Too many matches for a bounded replace-all; narrow the target.",
-            found=len(found), max=limit,
+            found=matched, max=limit,
         )
-    if expect_matches is not None and len(found) != expect_matches:
+    if expect_matches is not None and matched != expect_matches:
         raise ExpectMismatch(
             "The match count changed since it was read; nothing was replaced.",
-            expected=expect_matches, actual=len(found),
+            expected=expect_matches, actual=matched,
         )
     for match in found:
         inspect_removal(session, match.handle, confirm)
 
     # No Replacement.ClearFormatting: with no replacement formatting, Word
     # keeps the destination text's formatting, which is the safe default.
+    #
+    # The arguments are positional on purpose. On this Word build the keyword
+    # form `find.Execute(Replace=2)` returns True while replacing nothing, so
+    # the tool reported a count and left every match in place. The positional
+    # order is Word's own: FindText, MatchCase, MatchWholeWord, MatchWildcards,
+    # MatchSoundsLike, MatchAllWordForms, Forward, Wrap, Format, ReplaceWith,
+    # Replace.
     host = story_range(doc, container)
     find = session.guard(lambda: host.Find)
-    session.guard(lambda: setattr(find, "Text", pattern))
-    session.guard(lambda: setattr(find.Replacement, "Text", replacement))
-    session.guard(lambda: setattr(find, "MatchCase", match_case))
-    session.guard(lambda: setattr(find, "MatchWholeWord", whole_word))
-    session.guard(lambda: setattr(find, "MatchWildcards", wildcards))
-    session.guard(lambda: setattr(find, "Forward", True))
-    session.guard(lambda: setattr(find, "Wrap", 1))  # wdFindContinue
-    session.guard(lambda: find.Execute(Replace=2))  # wdReplaceAll
-    residual = len(inspect.find_all(session, spec, stop_after=1))
+    session.guard(lambda: find.Execute(
+        pattern, match_case, whole_word, wildcards,
+        False, False, True,
+        1,  # wdFindContinue: search the whole story
+        False,
+        replacement,
+        2,  # wdReplaceAll
+    ))
+    residual = len(inspect.find_all(
+        session, spec, max_matches=limit + 1, mint_tokens=False,
+    ))
+    # Word's ReplaceAll does not report how many replacements it made. What can
+    # be proved is how many matches disappeared: matched minus residual. A
+    # replacement that itself contains the pattern can make this pessimistic,
+    # which is why `verified` requires zero residual rather than a count.
+    replaced = matched - residual if residual <= matched else 0
     return {
         "pattern": pattern, "replacement": replacement,
-        "replaced": len(found), "residual_matches": residual,
+        "matched": matched, "replaced": replaced,
+        "residual_matches": residual, "verified": residual == 0,
         "bounded_by": limit,
         "formatting": "Word keeps the destination text's formatting unless the replacement sets Format.",
-        "verified": residual == 0,
     }
 
 

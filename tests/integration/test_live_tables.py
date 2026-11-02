@@ -6,6 +6,9 @@ matrix is read back from Word; nothing here trusts the builder's Python objects.
 `_grouped` mirrors `server.mutate`, so the undo record is the one a client sees.
 """
 
+import zipfile
+from xml.etree import ElementTree
+
 import pytest
 
 from word_mcp import context, inspect
@@ -20,6 +23,56 @@ from word_mcp.history import ChangeStack
 from word_mcp.operations import structure as structure_ops
 
 pytestmark = pytest.mark.integration
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _oracle_tables(path):
+    """The fixture's tables as the document shows them, from the saved .docx.
+
+    This is independent of Word and of `table_matrix`: grid spans place a
+    merged cell's text once, and every column the merge covers is blank.
+    """
+    with zipfile.ZipFile(path) as archive:
+        root = ElementTree.fromstring(archive.read("word/document.xml"))
+    tables = []
+    for table in root.iter(f"{W}tbl"):
+        rows = []
+        merged = []
+        columns = 0
+        for row_number, row in enumerate(table.findall(f"{W}tr"), start=1):
+            values = []
+            for cell in row.findall(f"{W}tc"):
+                span = 1
+                contin = False
+                props = cell.find(f"{W}tcPr")
+                if props is not None:
+                    grid_span = props.find(f"{W}gridSpan")
+                    if grid_span is not None:
+                        span = int(grid_span.get(f"{W}val", "1"))
+                    vmerge = props.find(f"{W}vMerge")
+                    contin = vmerge is not None and vmerge.get(f"{W}val") != "restart"
+                text = "\r".join(
+                    "".join(node.text or "" for node in paragraph.iter(f"{W}t"))
+                    for paragraph in cell.findall(f"{W}p")
+                )
+                if contin:
+                    for _ in range(span):
+                        values.append("")
+                        merged.append({"row": row_number, "column": len(values)})
+                else:
+                    values.append(text)
+                    for _ in range(span - 1):
+                        values.append("")
+                        merged.append({"row": row_number, "column": len(values)})
+            columns = max(columns, len(values))
+            rows.append(values)
+        for row in rows:
+            row.extend([""] * (columns - len(row)))
+        tables.append({"cells": rows, "rows": len(rows), "columns": columns,
+                       "merged_positions": merged})
+    return tables
+
 
 
 def _grouped(session, fn, label: str = "table") -> dict:
@@ -103,13 +156,22 @@ def test_live_tables_reads_every_table_and_one_from_word(tables_document):
     complex_table = everything["tables"][0]
     working_table = everything["tables"][1]
     vertical_table = everything["tables"][2]
+    oracle = _oracle_tables(tables_document.path)
     assert complex_table["rows"] == 5 and complex_table["columns"] == 3
-    assert complex_table["cells"] == tables_document["complex"]["cells"]
-    assert complex_table["merged_positions"] == tables_document["complex"]["merged_positions"]
-    assert working_table["cells"] == tables_document["working"]["cells"]
+    assert complex_table["cells"] == oracle[0]["cells"]
+    assert complex_table["merged_positions"] == oracle[0]["merged_positions"] == [
+        {"row": 4, "column": 2}
+    ]
+    assert complex_table["word_unaddressable"] == [{"row": 4, "column": 3}]
+    assert complex_table["grid_source"] == "ooxml_grid_spans"
+    assert working_table["cells"] == oracle[1]["cells"]
     assert working_table["merged_positions"] == []
-    assert vertical_table["cells"] == tables_document["vertical"]["cells"]
-    assert vertical_table["merged_positions"] == tables_document["vertical"]["merged_positions"]
+    assert vertical_table["cells"] == oracle[2]["cells"]
+    assert (
+        vertical_table["merged_positions"]
+        == oracle[2]["merged_positions"]
+        == [{"row": 3, "column": 1}]
+    )
 
     one = _read(session, 2)
     assert one["count"] == 3
@@ -126,8 +188,17 @@ def test_live_tables_reads_every_table_and_one_from_word(tables_document):
             for cell in table.Range.Cells
         }
 
-    for (row, column), text in session.call_operation(word_cells).items():
-        assert complex_table["cells"][row - 1][column - 1] == text, (row, column)
+    # Word's compressed addresses are not the visual columns after a merge, so
+    # compare the row's cells in Word's order with the visual row's non-empty
+    # cells. Every addressable cell appears exactly once and in the same order.
+    word = session.call_operation(word_cells)
+    for row in range(1, complex_table["rows"] + 1):
+        word_row = [
+            text for (number, _column), text in word.items() if number == row
+        ]
+        assert [text for text in complex_table["cells"][row - 1] if text] == [
+            text for text in word_row if text
+        ], row
 
     # document_context uses the same table_matrix, so it cannot drift.
     ctx = session.call_operation(lambda: context.document_context(session))
@@ -143,36 +214,54 @@ def test_live_tables_matrix_keeps_merged_empty_and_multi_paragraph_cells(
 ):
     session = tables_document.session
     matrix = _matrix(session, 1)
+    oracle = _oracle_tables(tables_document.path)
     complex_manifest = tables_document["complex"]
 
-    assert matrix == complex_manifest["cells"]
+    assert matrix == oracle[0]["cells"]
+    assert matrix[3] == ["Merged region", "", "3"]
     empty_row, empty_column = complex_manifest["empty_cell"]
     assert matrix[empty_row - 1][empty_column - 1] == ""
     multi_row, multi_column = complex_manifest["multi_paragraph_cell"]
     assert matrix[multi_row - 1][multi_column - 1] == "two\rparagraphs"
     assert _cell_text(session, 1, multi_row, multi_column) == "two\rparagraphs"
 
-    # A merged cell appears once, at Word's own origin; the position Word will
-    # not address is empty in the matrix.
-    merged = complex_manifest["merged_positions"][0]
+    # A merged cell appears once, at its visual origin; the column it spans is
+    # blank. The next cell stays in its own visual column.
+    merged = oracle[0]["merged_positions"][0]
+    assert merged == {"row": 4, "column": 2}
     assert matrix[merged["row"] - 1][merged["column"] - 1] == ""
-    assert complex_manifest["merged_positions"] == [
-        {"row": 4, "column": 3}
-    ]
     origin_row, origin_column = complex_manifest["merged_origin"]
     assert matrix[origin_row - 1][origin_column - 1] == "Merged region"
     assert _cell_text(session, 1, origin_row, origin_column) == "Merged region"
+    # The visual third column is not Word's compressed coordinate: Word refuses
+    # `Cell(4, 3)` and reports the "3" cell at `Cell(4, 2)`.
     with pytest.raises(WordMcpError):
         session.call_operation(
             lambda: session.guard(
-                lambda: session.doc().Tables(1).Cell(merged["row"], merged["column"])
+                lambda: session.doc().Tables(1).Cell(merged["row"], 3)
             )
         )
+    assert _cell_text(session, 1, 4, 2) == "3"
+    # Writing by visual position goes through the grid, so it cannot land in
+    # the merged cell by accident.
+    with pytest.raises(InvalidArgument) as refused:
+        _grouped(
+            session,
+            lambda: structure_ops.set_cell(
+                session, 1, merged["row"], merged["column"], "clobbered"
+            ),
+        )
+    assert refused.value.details["merged_positions"] == [merged]
+    written = _grouped(
+        session, lambda: structure_ops.set_cell(session, 1, 4, 3, "visual column")
+    )
+    assert written["actual"] == "visual column"
+    assert _matrix(session, 1)[3] == ["Merged region", "", "visual column"]
 
     # A vertical merge leaves the continuation position empty too, and Word
     # refuses the whole Row object on this table.
     vertical = _matrix(session, 3)
-    assert vertical == tables_document["vertical"]["cells"]
+    assert vertical == oracle[2]["cells"]
     assert vertical[2][0] == ""
     with pytest.raises(WordMcpError):
         session.call_operation(
@@ -206,7 +295,7 @@ def test_live_tables_set_cell_writes_reads_back_and_refuses_stale_or_merged(
         )
     assert _cell_text(session, 1, 2, 3) == "written"
 
-    merged = tables_document["complex"]["merged_positions"][0]
+    merged = {"row": 4, "column": 2}
     with pytest.raises(InvalidArgument) as refused:
         _grouped(
             session,
@@ -228,8 +317,9 @@ def test_live_tables_set_cell_writes_reads_back_and_refuses_stale_or_merged(
         ),
     )
     assert out["previous"] == "Merged region"
+    assert out["actual"] == "merged cell write"
     assert out["merged"] is True
-    assert out["merged_positions"] == [{"row": 4, "column": 3}]
+    assert out["merged_positions"] == [{"row": 4, "column": 2}]
     assert _cell_text(session, 1, origin_row, origin_column) == "merged cell write"
     assert _cell_text(session, 1, 4, 2) == "3"
 
@@ -258,7 +348,7 @@ def test_live_tables_fill_writes_one_cell_and_honours_expect(tables_document):
         )
     assert _cell_text(session, 2, 2, 2) == "99"
 
-    merged = tables_document["complex"]["merged_positions"][0]
+    merged = {"row": 4, "column": 2}
     with pytest.raises(InvalidArgument):
         _edit(
             session, action="fill", table_index=1, row=merged["row"],
@@ -282,7 +372,7 @@ def test_live_tables_sort_ascending_and_descending_excludes_the_header(
     with pytest.raises(InvalidArgument) as refused:
         _edit(session, action="sort", table_index=1, column=1)
     assert refused.value.details["merged_positions"] == [
-        {"row": 4, "column": 3}
+        {"row": 4, "column": 2}
     ]
 
 
@@ -338,7 +428,7 @@ def test_live_tables_width_shading_alignment_bold_autofit_and_borders(
             column=1, column_end=3, shading="#112233",
         )
     assert refused.value.details["merged_positions"] == [
-        {"row": 4, "column": 3}
+        {"row": 4, "column": 2}
     ]
 
     _edit(session, action="alignment", table_index=2, alignment="center")
@@ -455,7 +545,7 @@ def test_live_tables_delete_rows_and_columns_guard_and_count(tables_document):
     with pytest.raises(InvalidArgument) as refused:
         _edit(session, action="delete_rows", table_index=1, row=3, row_end=4)
     assert refused.value.details["merged_positions"] == [
-        {"row": 4, "column": 3}
+        {"row": 4, "column": 2}
     ]
     with pytest.raises(InvalidArgument):
         _edit(session, action="delete_columns", table_index=1, column=1)
@@ -500,8 +590,8 @@ def test_live_tables_merge_cells_is_guarded_and_flattens_the_matrix(tables_docum
     assert merged["removed"]["tables"] == 1
     matrix = _matrix(session, 2)
     assert matrix[1][0] == "C\r3"
-    assert matrix[1][1] == "iii"
-    assert matrix[1][2] == ""
+    assert matrix[1][1] == ""
+    assert matrix[1][2] == "iii"
     assert tables_document["working"]["cells"][1][2] == "iii"
 
     with pytest.raises(InvalidArgument):
@@ -565,6 +655,20 @@ def test_live_tables_insert_with_header_style_autofit_and_section_end(
         _edit(session, action="insert", placement="section_end")
     with pytest.raises(InvalidArgument):
         _edit(session, action="insert")
+    with pytest.raises(InvalidArgument) as refused:
+        _edit(
+            session, action="insert", target={"text": "Before the tables."},
+            rows=1, columns=2, values=[["a", "b", "c"]],
+        )
+    assert refused.value.details["values_columns"] == 3
+    table_count = _counts(session, 1)[2]
+    with pytest.raises(InvalidArgument) as refused:
+        _edit(
+            session, action="insert", target={"text": "Before the tables."},
+            rows=1, columns=1, values=[["a"], ["b"]],
+        )
+    assert refused.value.details["values_rows"] == 2
+    assert _counts(session, 1)[2] == table_count, "no table was created"
     with pytest.raises(InvalidArgument):
         _edit(
             session, action="insert", target={"text": "Before the tables."},
@@ -582,8 +686,172 @@ def test_live_tables_insert_with_header_style_autofit_and_section_end(
     assert _counts(session, 1)[2] == 5
 
 
+def test_live_tables_insert_keeps_the_target_text_and_honours_expect(tables_document):
+    """Tables.Add replaced the resolved text before this was fixed, and `expect`
+    was never consulted on the insert path."""
+    session = tables_document.session
+
+    def paragraphs():
+        doc = session.doc()
+        return [
+            str(doc.Paragraphs(number).Range.Text).rstrip("\r")
+            for number in range(1, int(doc.Paragraphs.Count) + 1)
+        ]
+
+    target = "Vertical merge."
+    assert target in session.call_operation(paragraphs)
+    tables_before = _counts(session, 1)[2]
+
+    inserted = _edit(
+        session, action="insert", target={"text": target},
+        rows=2, columns=2, values=[["kept", "1"], ["still", "2"]],
+        expect=target,
+    )
+    texts = session.call_operation(paragraphs)
+    assert target in texts, "inserting a table must not delete the target text"
+    assert inserted["tables_now"] == tables_before + 1
+    matrix = _matrix(session, inserted["table_index"])
+    assert matrix[0] == ["kept", "1"] and matrix[1] == ["still", "2"]
+
+    with pytest.raises(ExpectMismatch):
+        _edit(
+            session, action="insert", target={"text": target},
+            rows=1, columns=1, expect="A different paragraph",
+        )
+    assert _counts(session, 1)[2] == tables_before + 1, "a stale expect created no table"
+    assert target in session.call_operation(paragraphs)
+
+    # The last paragraph of the body is where Word refuses "Value out of range";
+    # an insert there still lands and keeps the heading.
+    last = session.call_operation(
+        lambda: (
+            int(session.doc().Paragraphs.Count),
+            str(
+                session.doc().Paragraphs(session.doc().Paragraphs.Count).Range.Text
+            ).rstrip("\r"),
+        )
+    )
+    at_end = _edit(
+        session, action="insert", target={"text": last[1]}, rows=1, columns=1,
+        expect=last[1],
+    )
+    assert at_end["tables_now"] == tables_before + 2
+    assert last[1] in session.call_operation(paragraphs)
+
+
 def test_live_tables_read_tables_reports_a_missing_table(tables_document):
     session = tables_document.session
     with pytest.raises(TargetNotFound) as missing:
         _read(session, 4)
     assert missing.value.details["tables"] == 3
+
+
+def test_live_tables_merged_table_shading_is_one_undo_group(tables_document):
+    """A merged table needs an OOXML span read; that read must not split the
+    undo record, so one undo removes the whole shading span."""
+    session = tables_document.session
+
+    def colours():
+        table = session.doc().Tables(1)
+        return [
+            int(table.Cell(row, column).Shading.BackgroundPatternColor)
+            for row in (1, 2)
+            for column in (1, 2, 3)
+        ]
+
+    before = session.call_operation(colours)
+    out = _edit(
+        session, action="shading", table_index=1, row=1, row_end=2,
+        column=1, column_end=3, shading="#112233",
+    )
+    assert out["undo_grouped"] is True
+    assert session.call_operation(colours) == [0x332211] * 6
+    session.call_operation(lambda: session.doc().Undo())
+    assert session.call_operation(colours) == before, (
+        "one undo must revert every cell the one shading call changed"
+    )
+
+
+def test_live_tables_cell_writes_guard_images_and_nested_tables(
+    cell_safety_document,
+):
+    """`Range.Text` deletes what the cell holds. An image or nested table needs
+    confirm; a plain cell must not need it, even though its Range.Tables names
+    the table that contains it."""
+    session = cell_safety_document.session
+
+    def cell_value(table_index, row, column):
+        return session.call_operation(
+            lambda: str(
+                session.doc().Tables(table_index).Cell(row, column).Range.Text
+            ).rstrip("\r\x07")
+        )
+
+    def images():
+        return session.call_operation(
+            lambda: int(session.doc().InlineShapes.Count)
+        )
+
+    def nested_tables(table_index, row, column):
+        return session.call_operation(
+            lambda: int(
+                session.doc().Tables(table_index).Cell(row, column).Tables.Count
+            )
+        )
+
+    plain_table = cell_safety_document["plain_table"]
+    plain_row, plain_column = cell_safety_document["plain_cell"]
+    written = _edit(
+        session, action="fill", table_index=plain_table, row=plain_row,
+        column=plain_column, value="written",
+    )
+    assert written["written"] is True
+    assert written["removed"]["tables"] == 0, (
+        "the containing table is not destroyed by replacing the cell text"
+    )
+
+    picture_table = 1
+    picture_row, picture_column = cell_safety_document["picture_cell"]
+    images_before = images()
+    with pytest.raises(ContentLossRefused) as refused:
+        _grouped(
+            session,
+            lambda: structure_ops.set_cell(
+                session, picture_table, picture_row, picture_column, "clobbered"
+            ),
+        )
+    assert refused.value.details["images"] == 1
+    assert cell_value(picture_table, picture_row, picture_column) != "clobbered"
+    assert images() == images_before, "nothing was overwritten"
+
+    replaced = _grouped(
+        session,
+        lambda: structure_ops.set_cell(
+            session, picture_table, picture_row, picture_column, "Replaced",
+            confirm=True,
+        ),
+    )
+    assert replaced["written"] is True
+    assert replaced["removed"]["images"] == 1
+    assert cell_value(picture_table, picture_row, picture_column) == "Replaced"
+    assert images() == images_before - 1
+
+    nested_row, nested_column = cell_safety_document["nested_cell"]
+    assert nested_tables(picture_table, nested_row, nested_column) == 1
+    with pytest.raises(ContentLossRefused) as refused:
+        _edit(
+            session, action="fill", table_index=picture_table, row=nested_row,
+            column=nested_column, value="clobbered",
+        )
+    assert refused.value.details["tables"] == 1, (
+        "the nested table is detected, the containing table is not"
+    )
+    assert nested_tables(picture_table, nested_row, nested_column) == 1
+
+    filled = _edit(
+        session, action="fill", table_index=picture_table, row=nested_row,
+        column=nested_column, value="Replaced", confirm=True,
+    )
+    assert filled["written"] is True
+    assert filled["removed"]["tables"] == 1
+    assert nested_tables(picture_table, nested_row, nested_column) == 0

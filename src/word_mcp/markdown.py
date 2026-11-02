@@ -13,6 +13,7 @@ Placement, insertion and the marker-to-picture step are Tasks 7d/7e; they consum
 from __future__ import annotations
 
 import re
+import secrets
 from dataclasses import dataclass, field
 from xml.sax.saxutils import escape, quoteattr
 
@@ -80,13 +81,18 @@ def wrap_fragment(xml: str) -> str:
     """Declare the namespaces on the fragment Word is asked to insert.
 
     The generated `w:` prefixes are meaningless without a declaration; a bare
-    `<w:p>` fails `Range.InsertXML` even though it looks correct.
+    `<w:p>` is not standalone WordprocessingML, whatever Word does with it.
     """
     return f'<w:body xmlns:w="{W_NS}" xmlns:r="{R_NS}">{xml}</w:body>'
 
 
-def _inline(token, images: list[PlannedImage]) -> tuple[str, str]:
-    """Inline runs and the plain text Word will hold for them."""
+def _inline(token, images: list[PlannedImage], nonce: str) -> tuple[str, str]:
+    """Inline runs and the plain text Word will hold for them.
+
+    `nonce` makes the image marker unique per render, so text already in the
+    document that looks like a marker cannot be mistaken for this render's
+    marker by the picture step.
+    """
     parts: list[str] = []
     plain: list[str] = []
     bold = italic = False
@@ -134,7 +140,7 @@ def _inline(token, images: list[PlannedImage]) -> tuple[str, str]:
             image_seen = True
             title = child.attrGet("title") or ""
             match = IMAGE_TITLE.match(title)
-            marker = f"[[word-mcp-image-{len(images) + 1}]]"
+            marker = f"[[word-mcp-image-{nonce}-{len(images) + 1}]]"
             images.append(
                 PlannedImage(
                     marker=marker,
@@ -194,6 +200,7 @@ def render(markdown_text: str, styles) -> Rendered:
     """Parse Markdown and render it with `styles` (a HouseStyles instance)."""
     md = require_parser()
     tokens = md.parse(markdown_text)
+    nonce = secrets.token_hex(4)
     out: list[str] = []
     blocks: list[str] = []
     kinds: list[str] = []
@@ -206,7 +213,7 @@ def render(markdown_text: str, styles) -> Rendered:
         token = tokens[i]
         if token.type == "heading_open":
             level = int(token.tag[1])
-            runs, plain = _inline(tokens[i + 1], images)
+            runs, plain = _inline(tokens[i + 1], images, nonce)
             # `heading_style` borrows the nearest level the document uses, so a
             # Markdown `###` still gets a style that exists in this template.
             out.append(paragraph(runs, styles.heading_style(level)))
@@ -230,7 +237,7 @@ def render(markdown_text: str, styles) -> Rendered:
                 blocks.append(caption_text)
                 kinds.append("paragraph")
             else:
-                runs, plain = _inline(inline, images)
+                runs, plain = _inline(inline, images, nonce)
                 out.append(paragraph(runs, style))
                 blocks.append(plain)
                 kinds.append("paragraph")
@@ -267,7 +274,7 @@ def render(markdown_text: str, styles) -> Rendered:
                 elif current.type == "tr_close":
                     rows.append(row)
                 elif current.type in ("th_open", "td_open"):
-                    row.append(_inline(tokens[j + 1], images)[1])
+                    row.append(_inline(tokens[j + 1], images, nonce)[1])
                     j += 1
                 j += 1
             # A table style is never borrowed from the body: Word would treat a

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import shutil
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ import pytest
 import win32com.client
 
 from word_mcp.session import ComWordSession
+from word_mcp.worker import ComWorker
 
 SOURCE = Path(__file__).resolve().parents[2] / "samples" / "plain.docx"
 
@@ -45,46 +47,195 @@ class LiveDocument:
         return self.manifest[key]
 
 
-@pytest.fixture(scope="session")
-def word_app():
-    """The one hidden Word instance every live test shares."""
-    try:
+class WordHost:
+    """One hidden Word instance confined to one STA thread.
+
+    `app` is deliberately not exposed. Every call takes a callable and runs it
+    on the worker with the application proxy; only ``None`` ever crosses back,
+    so a test thread can never hold or return a COM object. Calls carry the
+    same long operation deadline the server uses, so a stuck Word reports a
+    timeout instead of hanging pytest forever.
+    """
+
+    TIMEOUT_SECONDS = 300.0
+
+    def __init__(self) -> None:
+        self._worker = ComWorker(name="word-live-fixture")
+        try:
+            self._worker.call(self._start, timeout=self.TIMEOUT_SECONDS)
+        except BaseException:
+            self._worker.shutdown()
+            raise
+
+    def _start(self):
         app = win32com.client.DispatchEx("Word.Application")
         app.Visible = False
         app.DisplayAlerts = 0
+        self._app = app
+
+    def run(self, fn) -> None:
+        """Run `fn(app)` on the COM worker and discard any COM result."""
+        def invoke():
+            fn(self._app)
+            return None
+
+        self._worker.call(invoke, timeout=self.TIMEOUT_SECONDS)
+
+    def thread_id(self) -> int | None:
+        return self._worker.ident()
+
+    def shutdown(self) -> None:
+        try:
+            # Closing documents and dropping the application proxy happen on
+            # the owning apartment, so CoUninitialize below has nothing live to
+            # release while Word is already shutting down.
+            self._worker.call(self._stop, timeout=self.TIMEOUT_SECONDS)
+        finally:
+            self._worker.shutdown()
+
+    def _stop(self) -> None:
+        try:
+            self._close_all(self._app)
+        finally:
+            self._app = None
+
+    @staticmethod
+    def _close_all(app) -> None:
+        try:
+            # The loop's last document otherwise remains alive during Quit.
+            # Delete the complete collection even if closing a document fails.
+            docs = list(app.Documents)
+            try:
+                while docs:
+                    doc = docs.pop()
+                    try:
+                        doc.Close(SaveChanges=0)
+                    finally:
+                        del doc
+            finally:
+                del docs
+        finally:
+            app.Quit(SaveChanges=0)
+
+
+@pytest.fixture(scope="session")
+def word_app():
+    """The one hidden Word instance every live test shares.
+
+    The instance is created, used and quit on its own COM worker. The pytest
+    thread never receives a Word proxy: `run` is the only way in. That is the
+    same apartment rule the server enforces, and it is what makes the live
+    suite a check of the worker rather than a bypass of it.
+    """
+    try:
+        host = WordHost()
     except Exception as exc:  # noqa: BLE001 - the one legitimate skip
         pytest.skip(f"Word automation is not available: {exc}")
     try:
-        yield app
+        yield host
     finally:
+        host.shutdown()
+
+
+def _session_worker_threads() -> set[int]:
+    """Ids of session workers alive right now, except the server's own."""
+    from word_mcp import server
+
+    server_worker = getattr(server.SESSION, "_worker", None)
+    server_ident = server_worker.ident() if server_worker is not None else None
+    return {
+        thread.ident
+        for thread in threading.enumerate()
+        if thread.name.startswith("word-com")
+        and thread.is_alive()
+        and thread.ident != server_ident
+    }
+
+
+def _stale_token_owners() -> set[int]:
+    """Threads that minted anchor tokens and are gone now.
+
+    Anchor tokens hold live COM ranges. One left behind after its worker stops
+    is released later, off the apartment that created it, so a dead owner is a
+    teardown bug even when the worker thread itself was joined.
+    """
+    from word_mcp import inspect
+
+    alive = {thread.ident for thread in threading.enumerate() if thread.is_alive()}
+    return {
+        owner for owner in inspect.TOKENS._owners.values() if owner not in alive
+    }
+
+
+@pytest.fixture(autouse=True)
+def no_leaked_session_workers():
+    """Every fixture-created session must stop its worker at teardown.
+
+    This autouse finalizer runs after the function and module fixtures, so it
+    sees the state the next test would start from. ``word-com`` is the name
+    ComWordSession gives its worker; ``word-live-fixture`` is the shared Word
+    host thread and the server's own session is process-lived, so neither is
+    counted. It also checks anchor tokens: a token whose minting worker is
+    gone would release its COM range after CoUninitialize.
+    """
+    before = _session_worker_threads()
+    yield
+    leaked = _session_worker_threads() - before
+    assert not leaked, f"{len(leaked)} session worker thread(s) survived teardown"
+    stale = _stale_token_owners()
+    assert not stale, (
+        f"anchor token(s) outlived worker thread(s) {sorted(stale)}; "
+        "teardown must drop them on the owning worker"
+    )
+
+
+def _attach(host: WordHost, path: Path) -> ComWordSession:
+    """Open the copy in our own instance and pin it by its unique name.
+
+    If pinning fails, the session's worker is stopped and the opened copy is
+    closed here rather than left in Word for the whole session.
+    """
+    session: ComWordSession | None = None
+    try:
+        host.run(lambda app: app.Documents.Open(str(path), ReadOnly=False))
+        session = ComWordSession()
+        session.pin(path.name)
+    except BaseException:
+        if session is not None:
+            session.shutdown()
         try:
-            for doc in list(app.Documents):
-                doc.Close(SaveChanges=0)
-            app.Quit(SaveChanges=0)
-        except Exception:  # noqa: BLE001 - teardown must not mask a test result
+            host.run(lambda app: _close_path(app, path))
+        except Exception:  # noqa: BLE001 - the original error is the useful one
             pass
-
-
-def _attach(app, path: Path) -> ComWordSession:
-    """Open the copy in our own instance and pin it by its unique name."""
-    app.Documents.Open(str(path), ReadOnly=False)
-    session = ComWordSession()
-    session.pin(path.name)
+        path.unlink(missing_ok=True)
+        raise
     return session
 
 
-def _detach(app, session: ComWordSession, path: Path) -> None:
+def _detach(host: WordHost, session: ComWordSession, path: Path) -> None:
     try:
         session.unpin()
     except Exception:  # noqa: BLE001
         pass
+    # Release cached ranges on their own apartment while the document is still
+    # open, then stop the worker. Left running, every session leaks one STA
+    # thread whose CoUninitialize later runs against a Word instance that has
+    # already quit.
     try:
-        for doc in list(app.Documents):
-            if Path(str(doc.FullName)).resolve() == path.resolve():
-                doc.Close(SaveChanges=0)
+        session.shutdown()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        host.run(lambda app: _close_path(app, path))
     except Exception:  # noqa: BLE001
         pass
     path.unlink(missing_ok=True)
+
+
+def _close_path(app, path: Path) -> None:
+    for doc in list(app.Documents):
+        if Path(str(doc.FullName)).resolve() == path.resolve():
+            doc.Close(SaveChanges=0)
 
 
 @pytest.fixture()
@@ -285,7 +436,7 @@ def build_tables(path: Path) -> dict:
                 ["Merged region", "3", ""],
                 ["Gamma", "3", ""],
             ],
-            "merged_positions": [{"row": 4, "column": 3}],
+            "merged_positions": [{"row": 4, "column": 2}],
             "empty_cell": [2, 3],
             "multi_paragraph_cell": [3, 3],
             "merged_origin": [4, 1],
@@ -319,6 +470,59 @@ def tables_document(word_app, tmp_path) -> LiveDocument:
     """A fresh table document per test: every action mutates it."""
     path = tmp_path / f"word-mcp-tables-{uuid.uuid4().hex[:8]}.docx"
     manifest = build_tables(path)
+    session = _attach(word_app, path)
+    try:
+        yield LiveDocument(session=session, path=path, name=path.name, manifest=manifest)
+    finally:
+        _detach(word_app, session, path)
+
+
+def build_cell_safety(path: Path) -> dict:
+    """A table whose cells hold an inline picture and a nested table.
+
+    Replacing either cell's `Range.Text` destroys content a text revert cannot
+    restore, so both are guard surfaces. A plain table is the control: its cells
+    have no nested content and must still be writable without confirm.
+    """
+    from docx import Document
+    from docx.shared import Inches
+
+    png = path.parent / f"{path.stem}.png"
+    png.write_bytes(DOT_PNG)
+    doc = Document()
+    doc.add_heading("Cell safety", level=1)
+    doc.add_paragraph("Before the guarded table.")
+
+    guarded = doc.add_table(rows=2, cols=1)
+    guarded.style = "Table Grid"
+    picture_cell = guarded.cell(0, 0)
+    picture_cell.paragraphs[0].add_run().add_picture(str(png), width=Inches(0.05))
+    nested_cell = guarded.cell(1, 0)
+    nested_cell.text = ""
+    nested = nested_cell.add_table(rows=1, cols=1)
+    nested.cell(0, 0).text = "nested"
+
+    doc.add_paragraph("Between the tables.")
+    plain = doc.add_table(rows=1, cols=1)
+    plain.style = "Table Grid"
+    plain.cell(0, 0).text = "plain"
+
+    doc.save(path)
+    png.unlink(missing_ok=True)
+    return {
+        "tables": 2,
+        "picture_cell": [1, 1],
+        "nested_cell": [2, 1],
+        "plain_cell": [1, 1],
+        "plain_table": 2,
+    }
+
+
+@pytest.fixture()
+def cell_safety_document(word_app, tmp_path) -> LiveDocument:
+    """A fresh guarded-cell document per test: each write may remove content."""
+    path = tmp_path / f"word-mcp-cells-{uuid.uuid4().hex[:8]}.docx"
+    manifest = build_cell_safety(path)
     session = _attach(word_app, path)
     try:
         yield LiveDocument(session=session, path=path, name=path.name, manifest=manifest)
@@ -387,6 +591,117 @@ def sections_document(word_app, tmp_path) -> LiveDocument:
     """
     path = tmp_path / f"word-mcp-sections-{uuid.uuid4().hex[:8]}.docx"
     manifest = build_sections(path)
+    session = _attach(word_app, path)
+    try:
+        yield LiveDocument(session=session, path=path, name=path.name, manifest=manifest)
+    finally:
+        _detach(word_app, session, path)
+
+
+def build_header_footer(path: Path) -> dict:
+    """A body plus a header holding a picture and a PAGE field, and a footer.
+
+    Replacing either story's `Range.Text` deletes those objects, which is what
+    the header/footer removal guard must refuse without `confirm`.
+    """
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Inches
+
+    png = path.parent / f"{path.stem}.png"
+    png.write_bytes(DOT_PNG)
+    doc = Document()
+    doc.add_paragraph("Note anchor line.")
+    doc.add_paragraph("Second body line.")
+
+    section = doc.sections[0]
+    header = section.header.paragraphs[0]
+    header.add_run("Header ")
+    header.add_run().add_picture(str(png), width=Inches(0.05))
+    field = OxmlElement("w:fldSimple")
+    field.set(qn("w:instr"), " PAGE ")
+    run = OxmlElement("w:r")
+    text = OxmlElement("w:t")
+    text.text = "1"
+    run.append(text)
+    field.append(run)
+    header._p.append(field)
+
+    footer = section.footer.paragraphs[0]
+    footer.add_run("Footer ")
+    footer.add_run().add_picture(str(png), width=Inches(0.05))
+
+    doc.save(path)
+    png.unlink(missing_ok=True)
+    return {
+        "anchor": "Note anchor line.",
+        "header_images": 1,
+        "header_fields": 1,
+        "footer_images": 1,
+    }
+
+
+@pytest.fixture()
+def header_footer_document(word_app, tmp_path) -> LiveDocument:
+    """A fresh document per test: each header/footer write mutates it."""
+    path = tmp_path / f"word-mcp-header-{uuid.uuid4().hex[:8]}.docx"
+    manifest = build_header_footer(path)
+    session = _attach(word_app, path)
+    try:
+        yield LiveDocument(session=session, path=path, name=path.name, manifest=manifest)
+    finally:
+        _detach(word_app, session, path)
+
+
+def build_linked_header_footer(path: Path) -> dict:
+    """Two sections; section 2's primary header links to section 1's.
+
+    Section 1's header holds a picture and a PAGE field, and section 2 declares
+    no header part of its own, which is how Word represents "link to previous".
+    Writing section 2's header therefore reaches the same story object and would
+    edit section 1, which the conservative refusal must prevent.
+    """
+    from docx import Document
+    from docx.enum.section import WD_SECTION
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Inches
+
+    png = path.parent / f"{path.stem}.png"
+    png.write_bytes(DOT_PNG)
+    doc = Document()
+    doc.add_paragraph("First section body.")
+
+    header = doc.sections[0].header.paragraphs[0]
+    header.add_run("Previous header ")
+    header.add_run().add_picture(str(png), width=Inches(0.05))
+    field = OxmlElement("w:fldSimple")
+    field.set(qn("w:instr"), " PAGE ")
+    run = OxmlElement("w:r")
+    text = OxmlElement("w:t")
+    text.text = "1"
+    run.append(text)
+    field.append(run)
+    header._p.append(field)
+
+    doc.add_section(WD_SECTION.NEW_PAGE)
+    doc.add_paragraph("Second section body.")
+    doc.save(path)
+    png.unlink(missing_ok=True)
+    return {
+        "sections": 2,
+        "previous_header_text": "Previous header ",
+        "header_images": 1,
+        "header_fields": 1,
+    }
+
+
+@pytest.fixture()
+def linked_header_footer_document(word_app, tmp_path) -> LiveDocument:
+    """A fresh two-section document whose second header links to the first."""
+    path = tmp_path / f"word-mcp-linked-header-{uuid.uuid4().hex[:8]}.docx"
+    manifest = build_linked_header_footer(path)
     session = _attach(word_app, path)
     try:
         yield LiveDocument(session=session, path=path, name=path.name, manifest=manifest)

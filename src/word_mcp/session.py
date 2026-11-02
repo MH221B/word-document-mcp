@@ -67,6 +67,7 @@ class ComWordSession:
         self._info: DocumentInfo | None = None
         self._index: StructureIndex | None = None
         self._inventory: dict | None = None
+        self._inventory_fingerprint: tuple | None = None
         self._end_before: int | None = None
         self._change: tuple[int, int] | None = None
         self._macro_ok: bool | None = None
@@ -79,7 +80,9 @@ class ComWordSession:
         self._validated = False
         self._worker: ComWorker | None = None
         self._worker_lock = threading.Lock()
+        self._closed = False
         self._undo_open = False
+        self._undo_label = "word-mcp"
         self._context_baseline: tuple[str, list[str]] | None = None
 
     # -- connection ---------------------------------------------------------
@@ -205,6 +208,7 @@ class ComWordSession:
         self._info = matches[0][1]
         self._index = None
         self._inventory = None
+        self._inventory_fingerprint = None
         self._macro_ok = None
         self._macro_retry_after = 0.0
         return self._info
@@ -215,6 +219,7 @@ class ComWordSession:
         self._info = None
         self._index = None
         self._inventory = None
+        self._inventory_fingerprint = None
         self._validated = False
 
     def pinned(self) -> DocumentInfo | None:
@@ -271,28 +276,57 @@ class ComWordSession:
         Rebuilt only when the document's character count changed, so a repeated
         read costs a single cheap property read. The build writes into a local
         and is assigned only when complete, so a failure publishes nothing.
+
+        A rebuild drops an inventory that describes a different revision. The
+        inventory's revision includes cheap non-body scalars, so a comment,
+        bookmark, revision, content-control, track-changes, or protection change
+        is not hidden by an unchanged body length.
         """
         doc = self.doc()
         fingerprint = int(self.guard(lambda: doc.Content.End))
         if self._index is None or self._index.fingerprint != fingerprint:
+            if self._inventory is not None:
+                if not self._inventory_matches_live():
+                    self._inventory = None
+                    self._inventory_fingerprint = None
             count = int(self.guard(lambda: doc.Paragraphs.Count))
             self._index = StructureIndex.build(self, fingerprint, count)
         return self._index
+
+    def _inventory_matches_live(self) -> bool:
+        """Whether the cached inventory was read from the live revision."""
+        if self._inventory is None or self._inventory_fingerprint is None:
+            return False
+        try:
+            return self.inventory_revision() == self._inventory_fingerprint
+        except Exception:
+            # An unreadable fingerprint cannot prove the inventory is current.
+            return False
 
     def invalidate_index(self) -> None:
         """Drop the cached index and inventory; the next read rebuilds them."""
         self._index = None
         self._inventory = None
+        self._inventory_fingerprint = None
 
     @_on_worker
     def peek_index(self) -> StructureIndex | None:
-        """The cached index if it still matches the document. Never builds."""
+        """The cached index if it still matches the document. Never builds.
+
+        Only the index is dropped when it is stale. An inventory whose full
+        revision still matches survives, so a hand restyle does not force a slow
+        inventory re-read.
+        """
         index = self._index
         if index is None:
             return None
         doc = self.doc()
-        if int(self.guard(lambda: doc.Content.End)) != index.fingerprint:
-            self.invalidate_index()
+        live = int(self.guard(lambda: doc.Content.End))
+        if live != index.fingerprint:
+            self._index = None
+            if not self._inventory_matches_live():
+                self._inventory = None
+                self._inventory_fingerprint = None
             return None
         return index
 
@@ -300,9 +334,57 @@ class ComWordSession:
         """The cached document inventory, or None when it must be re-read."""
         return self._inventory
 
-    def set_inventory(self, payload: dict | None) -> None:
-        """Cache the inventory, or clear it with None."""
+    @_on_worker
+    def fresh_inventory(self) -> dict | None:
+        """The cached inventory only while it describes the live revision.
+
+        A caller that serves data straight from the cache (the content-control
+        list) must not trust a stale copy: the returned indices address the
+        document as it is now. A provably stale inventory is dropped, so the
+        next `inspect_document` re-reads it.
+        """
+        if self._inventory is None:
+            return None
+        if not self._inventory_matches_live():
+            self._inventory = None
+            self._inventory_fingerprint = None
+            return None
+        return self._inventory
+
+    def inventory_fingerprint(self):
+        """The document revision the cached inventory was read from."""
+        return self._inventory_fingerprint
+
+    @_on_worker
+    def inventory_revision(self) -> tuple:
+        """Cheap scalars that change when non-body document state changes.
+
+        Body length alone misses edits that preserve length and edits that only
+        add, remove, or resolve a comment, bookmark, revision, or content
+        control. The control count is one property read more, and it ties the
+        cached indices to the control set they describe. Word counts body
+        control markers in Content.End today, but that is an implementation
+        detail this cache should not depend on.
+        """
+        doc = self.doc()
+
+        def read():
+            return (
+                int(doc.Content.End),
+                int(doc.Comments.Count),
+                int(doc.Bookmarks.Count),
+                int(doc.Revisions.Count),
+                bool(doc.TrackRevisions),
+                int(doc.ProtectionType),
+                int(doc.ContentControls.Count),
+            )
+
+        return self.guard(read)
+
+    def set_inventory(self, payload: dict | None, fingerprint=None) -> None:
+        """Cache the inventory with the revision it describes, or clear it."""
         self._inventory = payload
+        self._inventory_fingerprint = None if payload is None else fingerprint
 
     # -- context baseline ---------------------------------------------------
 
@@ -437,7 +519,14 @@ class ComWordSession:
             self._undo_open = False
             return False
         self._undo_open = True
+        self._undo_label = label
         return True
+
+    @property
+    def undo_label(self) -> str:
+        """The label of the open record, so a reopen keeps Word's undo name."""
+        return self._undo_label
+
 
     def end_undo(self, opened: bool) -> bool:
         """Close the record. False means Word left the steps ungrouped."""
@@ -467,6 +556,36 @@ class ComWordSession:
             raise
         except Exception:
             self.invalidate_index()
+        else:
+            self._touch_inventory_fingerprint()
+
+    def _touch_inventory_fingerprint(self) -> None:
+        """Keep a surviving inventory tagged to the post-edit revision.
+
+        A successful agent edit that keeps the index also keeps the inventory
+        (the documented cache behaviour). Without moving the inventory's
+        fingerprint forward, the next `inspect_document` would see the old
+        revision, call it an external edit, and pay for a re-read.
+
+        A cold index cannot prove the inventory describes the same revision: a
+        hand edit may have happened before this agent write. In that case the
+        inventory is dropped instead of stamped with the new length, which would
+        hide the hand edit.
+        """
+        if self._inventory is None:
+            return
+        if self._index is None or self._inventory_fingerprint is None:
+            self._inventory = None
+            self._inventory_fingerprint = None
+            return
+        # The index settled at the post-edit body length; the non-body scalars
+        # are unchanged by the mutation classes that keep the inventory.
+        old = self._inventory_fingerprint
+        if not isinstance(old, tuple) or len(old) < 2:
+            self._inventory = None
+            self._inventory_fingerprint = None
+            return
+        self._inventory_fingerprint = (self._index.fingerprint, *old[1:])
 
     def _settle(self) -> None:
         index = self._index
@@ -480,6 +599,7 @@ class ComWordSession:
             if int(self.guard(lambda: doc.Content.End)) == index.fingerprint:
                 if self._effect == "inventory":
                     self._inventory = None
+                    self._inventory_fingerprint = None
                 return
             self.invalidate_index()
             return
@@ -511,6 +631,8 @@ class ComWordSession:
 
     def _com(self) -> ComWorker:
         with self._worker_lock:
+            if self._closed:
+                raise WordDisconnected("This session was shut down.")
             if self._worker is None:
                 self._worker = ComWorker()
             return self._worker
@@ -528,12 +650,73 @@ class ComWordSession:
         Never starts the worker: with no worker there is nowhere the caller
         could legitimately be, so the answer is always no.
         """
+        if self._closed:
+            raise WordDisconnected("This session was shut down.")
         worker = self._worker
         if worker is None or threading.get_ident() != worker.ident():
             raise InvalidArgument(
                 "COM access must run on the worker; wrap the operation in "
                 "session.call_operation()."
             )
+
+    def shutdown(self) -> None:
+        """Stop this session's worker after dropping its proxies on that thread.
+
+        Fixtures call this on a disposable session once they are done with it.
+        Without it the worker thread and its COM apartment survive until
+        interpreter exit, where ``CoUninitialize`` can run after Word is already
+        gone and surface as a fatal RPC exception.
+
+        A proxy must be released in the apartment that created it, so the pinned
+        document, the cached index and its minted ranges, and any result range
+        are dropped by a job on the worker before its ``CoUninitialize``. This
+        never starts a worker, never touches Word (closing the document is the
+        caller's job), and never raises: teardown must not mask a test result.
+        It is idempotent, and a closed session refuses further calls.
+        """
+        with self._worker_lock:
+            worker = self._worker
+            self._worker = None
+            self._closed = True
+        if worker is None:
+            # No apartment was ever created, so these are plain values only.
+            self._release()
+            return
+        owner = worker.ident()
+        if threading.get_ident() == owner:
+            self._release(owner)
+        else:
+            try:
+                worker.call(
+                    lambda: self._release(owner), timeout=WORKER_TIMEOUT_SECONDS
+                )
+            except Exception:  # noqa: BLE001 - teardown reports nothing
+                pass
+        worker.shutdown()
+
+    def _release(self, token_owner: int | None = None) -> None:
+        """Drop every COM reference this session holds. Runs on the worker.
+
+        `token_owner` is this worker's thread id. Anchor tokens live in a
+        process-wide store, so teardown removes only the entries minted on this
+        worker: dropping the whole store would invalidate an unrelated pinned
+        session's anchors, and leaving them would release their ranges later,
+        after this apartment, Word, or both are gone.
+        """
+        self._doc = None
+        self._info = None
+        self._index = None
+        self._inventory = None
+        self._inventory_fingerprint = None
+        self._result_range = None
+        self._end_before = None
+        self._change = None
+        self._validated = False
+        self._undo_open = False
+        if token_owner is not None:
+            from word_mcp.inspect import TOKENS
+
+            TOKENS.discard_minted_on(token_owner)
 
     def call_operation(self, fn: Callable[[], T]) -> T:
         """Run a whole tool operation on the worker.

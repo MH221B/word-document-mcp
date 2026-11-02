@@ -19,17 +19,22 @@ computed from Word after the write, and `mutate` adds `undo_grouped`.
 from __future__ import annotations
 
 import re
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from xml.etree import ElementTree
 
-from word_mcp.errors import ConfirmationRequired, InvalidArgument
+from word_mcp.addressing import normalise, split_container
+from word_mcp.errors import ConfirmationRequired, InvalidArgument, WordMcpError
 from word_mcp.markdown import CM_TO_POINTS, R_NS, W_NS, Rendered, render
+from word_mcp.media import image_source
 from word_mcp.operations import check_expect, inspect_removal
 from word_mcp.operations.ooxml import validate_ooxml
 from word_mcp.sections import house_styles, resolve_heading, section_bounds
 
 MAX_INSERT_BLOCKS = 200
 TABLE_CELL = 12
+WD_MAIN_TEXT_STORY = 1
+LISTED_BLOCKS = 20
 HEADER_FILL = "D9E2F3"
 HYPERLINK_INSTR = re.compile(r'HYPERLINK\s+"([^"]*)"', re.IGNORECASE)
 
@@ -98,13 +103,25 @@ def insert_markdown(
         )
     validate_ooxml(rendered.xml)
     blocks = _rendered_blocks(rendered)
-    image_sources = _resolved_image_sources(rendered)
 
     replace_length = 0
+    removed = None
     if placement == "cursor":
-        selection = session.guard(lambda: session.app().Selection.Range)
-        start, stop = int(session.guard(lambda: selection.Start)), int(
-            session.guard(lambda: selection.End)
+        selection = _active_selection(session, doc)
+        selection_range = session.guard(lambda: selection.Range)
+        story = int(session.guard(lambda: selection.StoryType))
+        if story != WD_MAIN_TEXT_STORY:
+            raise InvalidArgument(
+                "placement='cursor' writes only in the main body story; the "
+                "selection is in another story (a header, footer, note or text box).",
+                story=story,
+            )
+        if bool(session.guard(lambda: selection_range.Information(TABLE_CELL))):
+            raise InvalidArgument(
+                "placement='cursor' will not write inside a table cell."
+            )
+        start, stop = int(session.guard(lambda: selection_range.Start)), int(
+            session.guard(lambda: selection_range.End)
         )
         if start != stop and not confirm:
             raise ConfirmationRequired(
@@ -112,6 +129,12 @@ def insert_markdown(
                 "Pass confirm=true to proceed.",
                 selected_characters=stop - start,
             )
+        if start != stop:
+            # Replacing a selection deletes it. Confirm says the caller meant to
+            # replace; it does not say images, comments, tables or fields may be
+            # destroyed, so the same guard a delete uses runs before the write.
+            # A section break is refused even with confirm.
+            removed = inspect_removal(session, selection_range, confirm)
         boundary = start
         replace_length = stop - start
     elif placement == "section_end":
@@ -120,10 +143,21 @@ def insert_markdown(
         boundary = bounds.body_end
     else:
         match = resolve(session, spec)
+        # A header, footer, note or text box has its own offset space. Writing
+        # at those offsets through doc.Content would land in unrelated body text.
+        if split_container(match.container)[0] != "body":
+            raise InvalidArgument(
+                "placement='before'/'after' writes only in the main body story.",
+                container=match.container,
+            )
         # Paragraph placement, not range placement: a heading token ends before
         # its paragraph mark, so collapsing the token would append into the
         # heading paragraph instead of starting a new one.
         paragraph = session.guard(lambda: match.handle.Paragraphs(1).Range)
+        if bool(session.guard(lambda: paragraph.Information(TABLE_CELL))):
+            raise InvalidArgument(
+                "The target is inside a table cell; insert next to the table instead."
+            )
         if placement == "before":
             boundary = int(session.guard(lambda: paragraph.Start))
         else:
@@ -132,26 +166,68 @@ def insert_markdown(
     content_end = int(session.guard(lambda: doc.Content.End))
     append = boundary >= content_end - 1
     start = content_end if append else boundary
-    new_end = _write_blocks(session, doc, start, blocks, append=append)
-    if replace_length:
-        # A non-empty cursor selection is replaced, like InsertXML would.
-        session.guard(lambda: doc.Range(new_end, new_end + replace_length).Delete())
-    actual = _paragraph_texts(session, doc, start, len(rendered.blocks))
-    actual_tables = _table_texts(session, doc, start, len(rendered.tables))
-    images_inserted = _insert_images(session, doc, rendered, image_sources)
-    return {
+    with _image_sources(rendered) as image_sources:
+        new_end = _write_blocks(session, doc, start, blocks, append=append)
+        if replace_length:
+            # A non-empty cursor selection is replaced, like InsertXML would.
+            session.guard(lambda: doc.Range(new_end, new_end + replace_length).Delete())
+        actual = _paragraph_texts(session, doc, start, len(rendered.blocks))
+        actual_tables = _table_texts(session, doc, start, len(rendered.tables))
+        images_inserted = _insert_images(
+            session, doc, rendered, image_sources, start, new_end
+        )
+    payload = {
         "inserted_blocks": block_count,
         "tables_inserted": len(rendered.tables),
         "images_inserted": images_inserted,
         "placement": placement,
         "start": start,
         "end": new_end,
-        "expected_blocks": rendered.blocks[:20],
-        "actual_blocks": actual[:20],
+        "expected_blocks": rendered.blocks[:LISTED_BLOCKS],
+        "actual_blocks": actual[:LISTED_BLOCKS],
+        "blocks_listed": LISTED_BLOCKS,
+        "blocks_truncated": len(rendered.blocks) > LISTED_BLOCKS,
         "order_verified": actual == rendered.blocks,
         "tables_verified": actual_tables == rendered.tables,
         "styles": styles.describe(),
     }
+    if replace_length:
+        payload["replaced_selection"] = replace_length
+        payload["removed"] = removed
+    return payload
+
+
+def _active_selection(session, doc):
+    """The active window's selection, only when it belongs to the pinned document.
+
+    Word keeps one selection per window, and `Application.Selection` is the
+    active window's. The pinned document need not be the active one. Reading the
+    selection of another document would mix that document's offsets into a
+    write, and a following delete, on the pinned document, so the active
+    document is checked first and nothing is read from the selection until it
+    matches.
+    """
+    app = session.app()
+    try:
+        active = session.guard(lambda: app.ActiveDocument)
+        active_path = str(session.guard(lambda: active.FullName))
+    except WordMcpError:
+        raise
+    except Exception as exc:
+        raise InvalidArgument(
+            "placement='cursor' needs the pinned document to be the active "
+            "document in Word.",
+        ) from exc
+    pinned_path = str(session.guard(lambda: doc.FullName))
+    if active_path.casefold() != pinned_path.casefold():
+        raise InvalidArgument(
+            "placement='cursor' reads the active window's selection, but another "
+            "document is active. Activate the pinned document in Word or use a "
+            "target placement.",
+            active_document=active_path,
+            pinned_document=pinned_path,
+        )
+    return session.guard(lambda: app.Selection)
 
 
 def replace_section(
@@ -187,9 +263,14 @@ def replace_section(
         raise InvalidArgument(
             "Refusing to empty a section; supply replacement Markdown."
         )
+    if block_count > MAX_INSERT_BLOCKS:
+        raise InvalidArgument(
+            f"Refusing to insert {block_count} blocks; the limit is {MAX_INSERT_BLOCKS}.",
+            blocks=block_count,
+            max_blocks=MAX_INSERT_BLOCKS,
+        )
     validate_ooxml(rendered.xml)
     blocks = _rendered_blocks(rendered)
-    image_sources = _resolved_image_sources(rendered)
     if replace_heading:
         if not rendered.kinds or rendered.kinds[0] != "heading":
             raise InvalidArgument(
@@ -204,26 +285,43 @@ def replace_section(
     old_length = bounds.body_end - bounds.body_start
     append = old_length == 0 and bounds.body_start >= content_end - 1
     start = content_end if append else bounds.body_start
-    if removed["tables"] and old_length:
-        # Writing at a table's start lands inside its first cell, and deleting
-        # a range that contains a table fails ("Cannot edit Range"). Remove the
-        # old body first, which also removes the table, then write into a plain
-        # paragraph boundary.
-        _delete_body(session, doc, start, old_length)
-        old_length = 0
-    new_end = _write_blocks(session, doc, start, blocks, append=append)
-    if old_length:
-        _delete_body(session, doc, new_end, old_length)
-
-    actual = _paragraph_texts(session, doc, start, len(rendered_blocks))
-    actual_tables = _table_texts(session, doc, start, len(rendered.tables))
-    images_inserted = _insert_images(session, doc, rendered, image_sources)
-    if replace_heading:
-        # Change the heading only after the body accepted its replacement.
-        heading_range = session.guard(
-            lambda: doc.Range(bounds.heading_start, bounds.heading_end)
+    # A body that contains a table is written at its end first and the old
+    # body is removed afterwards. Deleting first would lose the section if the
+    # write then failed, and writing at a table's first cell nests a table
+    # inside it. Writing after the old body can at worst duplicate content.
+    write_start = bounds.body_end if (removed["tables"] and old_length) else start
+    with _image_sources(rendered) as image_sources:
+        new_end = _write_blocks(session, doc, write_start, blocks, append=append)
+        if old_length:
+            if removed["tables"]:
+                _delete_body(session, doc, bounds.body_start, old_length)
+                inserted_end = bounds.body_start + (new_end - write_start)
+            else:
+                _delete_body(session, doc, new_end, old_length)
+                inserted_end = new_end
+        else:
+            inserted_end = new_end
+        actual = _paragraph_texts(
+            session, doc, start if append else bounds.body_start, len(rendered_blocks)
         )
-        session.guard(lambda: setattr(heading_range, "Text", rendered.blocks[0]))
+        actual_tables = _table_texts(
+            session, doc, start if append else bounds.body_start, len(rendered.tables)
+        )
+        # Insert the pictures while the inserted range still has its final
+        # offsets: changing the heading first would shift `inserted_end`.
+        images_inserted = _insert_images(
+            session, doc, rendered, image_sources, bounds.body_start, inserted_end
+        )
+        heading_text_after = _heading_text(session, doc, bounds.heading_paragraph)
+        if replace_heading:
+            # Change the heading only after the body accepted its replacement.
+            heading_range = session.guard(
+                lambda: doc.Range(bounds.heading_start, bounds.heading_end)
+            )
+            session.guard(lambda: setattr(heading_range, "Text", rendered.blocks[0]))
+            heading_text_after = _heading_text(
+                session, doc, bounds.heading_paragraph
+            )
     sections_after = int(session.guard(lambda: doc.Sections.Count))
     return {
         "section": bounds.describe(),
@@ -231,12 +329,25 @@ def replace_section(
         "replaced_with_blocks": block_count,
         "tables_inserted": len(rendered.tables),
         "images_inserted": images_inserted,
-        "heading_preserved": not replace_heading,
+        "heading_text": heading_text_after,
+        "heading_preserved": normalise(heading_text_after) == normalise(bounds.text),
+        "heading_replaced": bool(replace_heading)
+        and normalise(heading_text_after) == normalise(rendered.blocks[0]),
         "section_breaks_preserved": sections_before == sections_after,
         "order_verified": actual == rendered_blocks,
         "tables_verified": actual_tables == rendered.tables,
-        "actual_blocks": actual[:20],
+        "actual_blocks": actual[:LISTED_BLOCKS],
+        "blocks_listed": LISTED_BLOCKS,
+        "blocks_truncated": len(rendered_blocks) > LISTED_BLOCKS,
     }
+
+
+def _heading_text(session, doc, paragraph_number: int) -> str:
+    """The heading's current text, read back after the body was rewritten."""
+    text = str(
+        session.guard(lambda: doc.Paragraphs(paragraph_number).Range.Text)
+    )
+    return text.replace("\r", "").replace("\x07", "").strip()
 
 
 def _rendered_blocks(rendered: Rendered) -> list[_Block]:
@@ -490,55 +601,78 @@ def _paragraph_texts(session, doc, start: int, count: int) -> list[str]:
 
 
 def _table_texts(session, doc, start: int, count: int) -> list[list[list[str]]]:
-    """The first `count` tables at or after `start`, as rows of cell text."""
+    """The first `count` tables at or after `start`, as rows of cell text.
+
+    The read-back runs after the write, inside the same undo record.
+    `table_matrix(ooxml=False)` keeps it off `Range.WordOpenXML`, which flushes
+    an open custom record on this build and would split the compound write into
+    two undo groups. The tables just written are unmerged, so Word's own cell
+    addresses are their visual grid.
+    """
     if count <= 0:
         return []
     from word_mcp.context import table_matrix
 
     host = session.guard(lambda: doc.Range(start, doc.Content.End))
     tables = session.guard(lambda: list(host.Tables))
-    return [table_matrix(session, table) for table in tables[:count]]
+    return [table_matrix(session, table, ooxml=False) for table in tables[:count]]
 
 
-def _local_image_source(source: str) -> str:
-    """One policy for paths, base64 and HTTPS, shared with edit_media."""
-    from word_mcp.media import image_source
+@contextmanager
+def _image_sources(rendered: Rendered):
+    """Resolve every image source before any write, and clean up temp files.
 
-    return image_source(path=source)
-
-
-def _resolved_image_sources(rendered: Rendered) -> dict[str, str]:
-    """Resolve every image source before any write, so a bad path cannot leave
-    a half-replaced section."""
-    return {plan.marker: _local_image_source(plan.source) for plan in rendered.images}
+    A bad path must not leave a half-replaced section, so resolution happens at
+    the context's entry. Base64 and HTTPS input becomes a temporary file that
+    is removed when the write finishes, whether it succeeded or not.
+    """
+    with ExitStack() as stack:
+        yield {
+            plan.marker: stack.enter_context(image_source(path=plan.source))
+            for plan in rendered.images
+        }
 
 
 def _insert_images(
-    session, doc, rendered: Rendered, sources: dict[str, str] | None = None
+    session, doc, rendered: Rendered, sources: dict[str, str] | None = None,
+    start: int = 0, end: int | None = None,
 ) -> int:
     """Replace each image marker with the picture it stands for.
 
     A marker survives tables, empty paragraphs and Word's own paragraph
-    renumbering, which a paragraph ordinal does not. The marker text is removed
-    before the picture is placed: on this build `AddPicture(Range=marker)`
-    expands the range over the picture, so deleting afterwards would delete the
-    picture too.
+    renumbering, which a paragraph ordinal does not. The marker is unique per
+    render, and the search is restricted to the range just written, so a marker
+    that already existed in the document is never touched.
     """
     sources = sources or {}
     inserted = 0
+    stop = int(session.guard(lambda: doc.Content.End)) if end is None else end
     for plan in rendered.images:
-        rng = session.guard(lambda: doc.Content.Duplicate)
-        find = session.guard(lambda r=rng: r.Find)
+        host = session.guard(lambda: doc.Range(start, max(start, stop)).Duplicate)
+        find = session.guard(lambda h=host: h.Find)
         session.guard(lambda f=find, m=plan.marker: setattr(f, "Text", m))
+        session.guard(lambda f=find: setattr(f, "Forward", True))
+        session.guard(lambda f=find: setattr(f, "Wrap", 0))  # wdFindStop
         if not session.guard(lambda: find.Execute()):
             raise InvalidArgument(
                 "An image marker disappeared during insertion.",
-                marker=plan.marker,
+                marker=plan.marker, partial=True,
             )
         target = session.guard(lambda: find.Parent)
         position = int(session.guard(lambda t=target: t.Start))
+        if position < start or int(session.guard(lambda t=target: t.End)) > max(start, stop):
+            raise InvalidArgument(
+                "An image marker matched outside the inserted range; refusing to "
+                "touch existing text.",
+                marker=plan.marker, partial=True,
+            )
         session.guard(lambda t=target: t.Delete())
-        source_path = sources.get(plan.marker) or _local_image_source(plan.source)
+        source_path = sources.get(plan.marker)
+        if source_path is None:
+            raise InvalidArgument(
+                "An image source was not resolved before the write.",
+                marker=plan.marker,
+            )
         shape = session.guard(
             lambda: doc.InlineShapes.AddPicture(
                 FileName=source_path,

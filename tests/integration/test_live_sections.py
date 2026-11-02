@@ -10,7 +10,7 @@ from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
 from docx.shared import Pt
 
-from word_mcp import sections
+from word_mcp import inspect, sections
 from word_mcp.errors import (
     AmbiguousTarget,
     ConfirmationRequired,
@@ -67,6 +67,19 @@ def test_duplicates_and_table_decoys_are_not_body_candidates(sections_document):
     assert "First overview body." in _text(
         session, first.body_start, first.body_end
     )[0]
+
+
+def test_a_token_on_a_table_heading_is_refused(sections_document):
+    session = sections_document.session
+    match = session.call_operation(
+        lambda: inspect.resolve(session, inspect.TargetSpec(text="Decoy"))
+    )
+    token = session.call_operation(lambda: sections.TOKENS.add(match))
+    with pytest.raises(TargetNotFound) as refused:
+        session.call_operation(
+            lambda: sections.resolve_heading(session, token=token)
+        )
+    assert "table cell" in refused.value.message
 
 
 def test_section_break_is_never_inside_the_alpha_body(sections_document):

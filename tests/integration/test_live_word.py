@@ -9,17 +9,24 @@ Tests run in file order and edit that disposable copy; the fixture closes it
 with SaveChanges=0. Every Word proxy is obtained and used on the session worker.
 """
 
+import base64
 import json
 
 import pytest
 
 from word_mcp import inspect, server
+from word_mcp.errors import InvalidArgument
 from word_mcp.history import ChangeStack
+from word_mcp.operations import content as content_ops
 from word_mcp.operations import document as document_ops
 from word_mcp.operations import structure as structure_ops
 from word_mcp.operations import text as text_ops
 
 pytestmark = pytest.mark.integration
+
+DOT_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
 
 
 @pytest.fixture(scope="module")
@@ -152,6 +159,61 @@ def test_footer_matches_keep_their_own_story(session):
     assert matches[0].container == "footer"
 
 
+def test_table_insert_refuses_a_target_in_another_story(session):
+    """A footer's offsets are story-relative. Tables.Add at those offsets would
+    create the table in the body at unrelated text, unreachable by its index."""
+    tables_before = session.guard(lambda: int(session.doc().Tables.Count))
+
+    with pytest.raises(InvalidArgument) as refused:
+        on_worker(
+            session, structure_ops.edit_table, ChangeStack(), inspect.resolve,
+            action="insert",
+            spec=inspect.TargetSpec(text="Stage footer", container="footer"),
+            rows=1, columns=1,
+        )
+
+    assert refused.value.details["container"] == "footer"
+    assert session.guard(lambda: int(session.doc().Tables.Count)) == tables_before
+
+
+def test_image_insert_refuses_a_target_in_another_story(session, tmp_path):
+    source = tmp_path / "dot.png"
+    source.write_bytes(DOT_PNG)
+    images_before = session.guard(lambda: int(session.doc().InlineShapes.Count))
+
+    with pytest.raises(InvalidArgument) as refused:
+        on_worker(
+            session, content_ops.edit_media, inspect.resolve,
+            action="insert",
+            spec=inspect.TargetSpec(text="Stage footer", container="footer"),
+            path=str(source),
+        )
+
+    assert refused.value.details["container"] == "footer"
+    assert session.guard(lambda: int(session.doc().InlineShapes.Count)) == images_before
+
+
+def test_explicit_format_mode_without_formatting_refuses_before_writing(
+    session, manifest
+):
+    """The write used to happen first and the invalid_argument then looked like
+    a pre-write refusal, so the caller had no reason to reread the document."""
+    spec = inspect.TargetSpec(text=manifest["anchors"]["riders"])
+    before = paragraph_text(session, spec)
+    stack = ChangeStack()
+
+    with pytest.raises(InvalidArgument) as refused:
+        on_worker(
+            session, text_ops.edit_text, stack, spec, inspect.resolve,
+            action="insert", text=" SHOULD NOT APPEAR", position="end",
+            format_mode="explicit", formatting=None,
+        )
+
+    assert "formatting" in str(refused.value)
+    assert paragraph_text(session, spec) == before
+    assert stack.newest() is None
+
+
 def test_style_only_insert_has_no_direct_formatting(session, manifest):
     stack = ChangeStack()
     on_worker(
@@ -235,6 +297,40 @@ def test_inventory_is_cached_until_the_document_changes(session):
     assert on_worker(session, inspect.inspect_document, refresh=True) is not first
 
 
+def test_inventory_sees_a_manual_edit_without_refresh(session):
+    """The inventory carries the revision it was read from, so a hand edit is
+    detected even when the caller does not pass refresh=true."""
+    first = on_worker(session, inspect.inspect_document)
+    session.call_operation(
+        lambda: session.doc().Content.InsertAfter("\rmanual inventory edit")
+    )
+    second = on_worker(session, inspect.inspect_document)
+    assert second is not first, "the old revision must not be served"
+
+
+def test_inventory_sees_a_comment_added_by_hand(session):
+    """A non-body change keeps the body length identical; the inventory
+    signature must still notice it."""
+    first = on_worker(session, inspect.inspect_document)
+    session.call_operation(
+        lambda: session.doc().Comments.Add(session.doc().Content, "manual comment")
+    )
+    second = on_worker(session, inspect.inspect_document)
+    assert second is not first
+    assert session.inventory_fingerprint()[1] >= 1
+
+
+def test_a_cold_outline_keeps_a_matching_inventory(session):
+    """document_outline after inspect_document must not force a slow inventory
+    re-read when the inventory already describes the live revision."""
+    session.invalidate_index()
+    inventory = on_worker(session, inspect.inspect_document)
+    assert session.peek_index() is None, "the fixture starts with a cold index"
+    on_worker(session, inspect.document_outline)
+    assert session.peek_index() is not None
+    assert session.inventory() is inventory
+
+
 def test_caption_above_the_anchor_is_found(session, manifest):
     stack = ChangeStack()
     on_worker(
@@ -296,12 +392,27 @@ def test_cold_find_does_not_build_or_walk_paragraphs(session, monkeypatch):
 def test_a_heading_filter_builds_the_index(session, manifest):
     session.invalidate_index()
     heading_text = manifest["headings"][-1]["text"]
+    # The phrase occurs under both headings, so only the filter can pick one.
+    # ("Total" is not usable here: "Totals" survives the table insert now, so
+    # the phrase has two matches in the Risks section alone.)
+    phrase = "item in the body."
+    unfiltered = on_worker(
+        session, inspect.find_all, inspect.TargetSpec(text=phrase),
+        mint_tokens=False,
+    )
+    assert len(unfiltered) > 1, "the phrase is not unique in the document"
+    assert all(m.heading_path is None for m in unfiltered), "the search stayed cold"
+
     match = on_worker(
         session, inspect.resolve,
-        inspect.TargetSpec(text="Total", heading_path=heading_text),
+        inspect.TargetSpec(text=phrase, heading_path=heading_text),
     )
     assert session.peek_index() is not None, "a structure request builds the index"
     assert heading_text in (match.heading_path or "")
+    paragraph = session.call_operation(
+        lambda: str(match.handle.Paragraphs(1).Range.Text)
+    )
+    assert paragraph.startswith("First item"), "the Risks occurrence was chosen"
 
 
 def test_live_paragraph_index_agrees_with_a_warm_index(session):

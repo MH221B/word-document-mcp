@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from word_mcp.addressing import split_container
+from word_mcp.captions import insert_caption
 from word_mcp.errors import InvalidArgument, TargetNotFound, UnsupportedOnThisBuild
 from word_mcp.media import document_images, find_image, image_source
 from word_mcp.operations import (
     check_expect,
-    insert_caption,
     inspect_removal,
+    paragraph_end,
     pick,
 )
 
@@ -44,14 +46,32 @@ def edit_media(
     if action == "insert":
         if not path and not data:
             raise InvalidArgument("action='insert' needs a path or data.")
-        match = resolve(session, spec)
-        source = image_source(path=path, data=data)
-        shape = session.guard(
-            lambda: doc.InlineShapes.AddPicture(
-                FileName=source, LinkToFile=False, SaveWithDocument=True,
-                Range=match.handle,
+        if spec is None:
+            raise InvalidArgument(
+                "action='insert' needs a target with a token, text, style or "
+                "heading_path."
             )
-        )
+        match = resolve(session, spec)
+        # A header, footer, note or text box has its own offset space. The
+        # picture would be anchored at a body offset that means different text,
+        # and its index would not describe where it landed.
+        if split_container(match.container)[0] != "body":
+            raise InvalidArgument(
+                "action='insert' writes only in the main body story; the target "
+                "is in another story (a header, footer, note or text box).",
+                container=match.container,
+            )
+        # The target is a precondition, not a range to replace: the picture is
+        # anchored at the end of its paragraph, so its text survives.
+        check_expect(session, match.handle, expect)
+        point = paragraph_end(session, match.handle)
+        with image_source(path=path, data=data) as source:
+            shape = session.guard(
+                lambda: doc.InlineShapes.AddPicture(
+                    FileName=source, LinkToFile=False, SaveWithDocument=True,
+                    Range=point,
+                )
+            )
         _apply_size(session, shape, width, height)
         offset = int(session.guard(lambda: shape.Range.Start))
         item = _item_at(session, offset, "inline")
@@ -60,6 +80,8 @@ def edit_media(
             "at": match.describe(),
             "width": float(session.guard(lambda: shape.Width)),
             "height": float(session.guard(lambda: shape.Height)),
+            "note": "The picture is inserted at the end of the target's paragraph; "
+                    "the target text is not replaced.",
         }
         if item is not None:
             payload.update(
@@ -135,17 +157,17 @@ def edit_media(
         check_expect(session, anchor, expect)
         inspect_removal(session, anchor, confirm)
         old_width, old_height = ref.width, ref.height
-        source = image_source(path=path, data=data)
-        shape = session.guard(
-            lambda: doc.InlineShapes.AddPicture(
-                FileName=source, LinkToFile=False, SaveWithDocument=True, Range=anchor
+        with image_source(path=path, data=data) as source:
+            shape = session.guard(
+                lambda: doc.InlineShapes.AddPicture(
+                    FileName=source, LinkToFile=False, SaveWithDocument=True, Range=anchor
+                )
             )
-        )
-        _apply_size(
-            session, shape,
-            width if width is not None else old_width,
-            height if height is not None else old_height,
-        )
+            _apply_size(
+                session, shape,
+                width if width is not None else old_width,
+                height if height is not None else old_height,
+            )
         session.guard(lambda: ref.shape.Delete())
         new_offset = int(session.guard(lambda: shape.Range.Start))
         item = _item_at(session, new_offset, "inline")
@@ -235,10 +257,17 @@ def edit_links(session, resolve, action: str, spec=None, **kwargs) -> dict:
         session.require_writable()
         text = kwargs.get("text", "")
         match = resolve(session, spec)
+        # Word's signature is Add(Range, Reference, Text). Passing the body text
+        # second made it the custom reference mark and left the note body empty
+        # (confirmed live). An empty Reference asks for automatic numbering.
         if action == "footnote":
-            session.guard(lambda: match.handle.Footnotes.Add(match.handle, text))
+            session.guard(
+                lambda: match.handle.Footnotes.Add(match.handle, "", text)
+            )
         else:
-            session.guard(lambda: match.handle.Endnotes.Add(match.handle, text))
+            session.guard(
+                lambda: match.handle.Endnotes.Add(match.handle, "", text)
+            )
         return {action: text, "at": match.describe()}
 
     raise InvalidArgument(
@@ -295,10 +324,13 @@ def edit_content_controls(
         return {"inserted": control_type, "tag": tag, "title": title, "at": match.describe()}
 
     if action == "list":
-        # Reuse the cached inventory when it is warm. Reading the whole inventory
-        # cold just to list controls would cost more than the controls do, so fall
-        # back to reading the collection directly.
-        cached = session.inventory()
+        # Reuse the cached inventory only while it describes the live document.
+        # A control added or removed by hand can change the indices this list
+        # reports even when the body text is untouched, so serving the cache
+        # without this check would repeat stale indices. Reading the whole
+        # inventory cold just to list controls would cost more than the controls
+        # do, so fall back to reading the collection directly.
+        cached = session.fresh_inventory()
         if cached is not None:
             return {"content_controls": cached["content_controls"]}
         controls = session.guard(lambda: list(doc.ContentControls))

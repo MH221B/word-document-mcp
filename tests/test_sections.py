@@ -190,6 +190,26 @@ def test_a_table_heading_cannot_have_section_bounds():
         section_bounds(session, 0)
 
 
+def test_a_token_on_a_table_heading_is_not_a_body_section(monkeypatch):
+    import types
+
+    import word_mcp.sections as sections
+
+    text = "Body\rone\rSame\rtwo\r"
+    headings = [
+        Heading(1, "Heading 1", "Body", 0, 4, ""),
+        Heading(2, "Heading 2", "Same", 9, 13, ""),
+    ]
+    session = _Session(_index(headings, text), text, table_offsets={9})
+    handle = types.SimpleNamespace(Start=9, End=13, Text="Same")
+    monkeypatch.setattr(
+        sections.TOKENS, "get", lambda token: types.SimpleNamespace(handle=handle)
+    )
+    with pytest.raises(TargetNotFound) as caught:
+        resolve_heading(session, token="table-heading")
+    assert "table cell" in caught.value.message
+
+
 def test_exact_text_does_not_match_a_longer_heading():
     text = "Overview\rone\rOverview of risks\rtwo\r"
     headings = [

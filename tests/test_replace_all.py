@@ -13,9 +13,13 @@ class _Find:
     def __init__(self):
         self.Replacement = _Replacement()
         self.executed = False
+        self.args = ()
 
-    def Execute(self, Replace=0):
+    def Execute(self, *args, **kwargs):
+        # Word's bindings accept the keyword form but silently ignore Replace on
+        # this build; the operation must pass the documented positional order.
         self.executed = True
+        self.args = args
         return True
 
 
@@ -62,10 +66,37 @@ def test_replace_all_refuses_a_changed_match_count(monkeypatch):
 
 def test_replace_all_checks_removal_before_executing(monkeypatch):
     calls = []
-    monkeypatch.setattr(inspect, "find_all", lambda *a, **k: [_match()])
+    removals = []
+
+    def fake_find_all(*args, **kwargs):
+        calls.append(kwargs.get("mint_tokens"))
+        return [_match()] if len(calls) == 1 else []
+
+    monkeypatch.setattr(inspect, "find_all", fake_find_all)
     monkeypatch.setattr(
-        "word_mcp.operations.inspect_removal", lambda *a, **k: calls.append("guard")
+        "word_mcp.operations.inspect_removal", lambda *a, **k: removals.append("guard")
     )
-    out = text_ops.replace_all(_Session([]), "x", "y")
-    assert calls == ["guard"]
+    session = _Session([])
+    out = text_ops.replace_all(session, "x", "y")
+    assert removals == ["guard"]
+    assert calls == [False, False], "counting passes must not mint tokens"
+    # Positional Replace must be wdReplaceAll (2). Word ignores the keyword
+    # form while returning True, which made replace_all a no-op reported as
+    # success.
+    assert session.doc_obj.Content.Find.args[-1] == 2
+    assert out["matched"] == 1
     assert out["replaced"] == 1
+    assert out["residual_matches"] == 0
+    assert out["verified"] is True
+
+
+def test_replace_all_does_not_claim_replacements_word_did_not_make(monkeypatch):
+    """If nothing was replaced, every match is still residual; the old count
+    reported the pre-replacement match count as `replaced`."""
+    monkeypatch.setattr(inspect, "find_all", lambda *a, **k: [_match()])
+    monkeypatch.setattr("word_mcp.operations.inspect_removal", lambda *a, **k: {})
+    out = text_ops.replace_all(_Session([]), "x", "y")
+    assert out["matched"] == 1
+    assert out["replaced"] == 0
+    assert out["residual_matches"] == 1
+    assert out["verified"] is False

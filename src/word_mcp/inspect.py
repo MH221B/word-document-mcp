@@ -23,12 +23,6 @@ TOKENS = TokenStore()
 
 FIND_MIN_LIMIT = 1
 FIND_MAX_LIMIT = 50
-# Measured and rejected on Word 16.0: the per-paragraph text cache added a Range.End
-# read per hit (about as expensive as the Range.Text read it saved) plus one
-# paragraph read, so the 20-near-hit median got 0.9% better at best and 24% worse
-# when a paragraph held five hits. See docs/superpowers/reports/
-# 2026-10-28-find-parity-benchmark.md. Kept as an off switch for a future attempt.
-DENSE_TEXT_CACHE = False
 
 
 def check_find_limit(limit: int) -> int:
@@ -115,8 +109,7 @@ def match_from_range(
     container: str = "body",
     need_style: bool = True,
     doc_end: int | None = None,
-    text: str | None = None,
-    start: int | None = None,
+    register: bool = True,
 ) -> Match:
     """Wrap a Word range as a Match and register an anchor token for it.
 
@@ -124,13 +117,12 @@ def match_from_range(
     answers with a live paragraph count and no heading path; a header or footer
     has its own offset space, so it is scanned within its own story.
 
-    `text` is the match text when the caller already has it (the dense-result
-    cache slices it out of one paragraph read); only a None reads the range.
-    `start` is the same deal for the range's Start offset.
+    ``register=False`` describes the range without storing a token. Internal
+    counting (replace_all) uses it so a lookup cannot pollute the token store.
     """
     name, _ = split_container(container)
     if index is not None:
-        offset = start if start is not None else session.guard(lambda: handle.Start)
+        offset = session.guard(lambda: handle.Start)
         paragraph_index = index.paragraph_index(offset)
         path = index.heading_path(offset)
     elif name == "body":
@@ -141,8 +133,7 @@ def match_from_range(
         path = None
     else:
         paragraph_index, path, _ = paragraph_context(session, handle, paragraphs)
-    if text is None:
-        text = str(session.guard(lambda: handle.Text))
+    text = str(session.guard(lambda: handle.Text))
     text = text.replace("\r", "").replace("\x07", "")
     style = str(session.guard(lambda: handle.Style.NameLocal)) if need_style else ""
     match = Match(
@@ -155,7 +146,8 @@ def match_from_range(
         snippet=text[:80],
         handle=handle,
     )
-    TOKENS.add(match)
+    if register:
+        TOKENS.add(match)
     return match
 
 
@@ -333,15 +325,9 @@ def search_range(session, doc: Any, spec: TargetSpec):
     return story_range(doc, spec.container)
 
 
-def _paragraph_text(session, doc, index, paragraph_number: int) -> tuple[int, str]:
-    start = index.paragraph_starts[paragraph_number]
-    rng = session.guard(lambda p=start: doc.Range(p, p).Paragraphs(1).Range)
-    return start, str(session.guard(lambda r=rng: r.Text))
-
-
 def find_all(
     session, spec: TargetSpec, stop_after: int | None = None,
-    max_matches: int = MAX_CANDIDATES,
+    max_matches: int = MAX_CANDIDATES, mint_tokens: bool = True,
 ) -> list[Match]:
     """Every match, without the ambiguity failure. Used by find_text.
 
@@ -352,6 +338,10 @@ def find_all(
 
     `max_matches` is the hard cap: find_text keeps the 50 of MAX_CANDIDATES,
     replace_all passes a larger bound so it can prove a search is bounded.
+
+    `mint_tokens=False` is for counting passes: the matches are described but no
+    anchor tokens are stored, so a replace_all cannot crowd out tokens a caller
+    is holding.
 
     A cold body is labelled live. A heading_path filter is the one search that
     builds the structure index, because it asks for structure.
@@ -385,37 +375,15 @@ def find_all(
 
     find = session.guard(_setup)
     found: list[Match] = []
-    paragraph_uses: dict[int, int] = {}
-    paragraph_text: dict[int, tuple[int, str]] = {}
     while session.guard(lambda: bool(find.Execute())):
         # Word redefines the searched range to the match, so Duplicate it before
         # the next Execute moves it on. doc.Range() would map these offsets into
         # the body and lose the match inside a header or footer.
         rng = session.guard(lambda: find.Parent.Duplicate)
-        text = None
-        start = None
-        if DENSE_TEXT_CACHE and index is not None:
-            # The offsets are only read when the cache can use them: on a cold
-            # search this costs exactly what the uncached path costs.
-            start = int(session.guard(lambda: rng.Start))
-            key = index.paragraph_index(start)
-            if key >= 0:
-                seen = paragraph_uses.get(key, 0)
-                if seen and key in paragraph_text:
-                    end = int(session.guard(lambda: rng.End))
-                    p_start, p_text = paragraph_text[key]
-                    if 0 <= start - p_start <= end - p_start <= len(p_text):
-                        text = p_text[start - p_start : end - p_start]
-                    # else the range crosses a cell boundary; read it directly
-                if text is None:
-                    text = str(session.guard(lambda: rng.Text))
-                    if seen == 1:  # second use: one read serves this match onwards
-                        paragraph_text[key] = _paragraph_text(session, doc, index, key)
-                paragraph_uses[key] = seen + 1
         found.append(
             match_from_range(
                 session, rng, index, paragraphs, spec.container,
-                bool(spec.style), doc_end, text=text, start=start,
+                bool(spec.style), doc_end, register=mint_tokens,
             )
         )
         if stop_after is not None and len(found) >= stop_after:
@@ -428,7 +396,7 @@ def find_all(
 def resolve(session, spec: TargetSpec) -> Match:
     """One location, or an exception carrying the candidates."""
     if spec.token:
-        return TOKENS.get(spec.token)
+        return TOKENS.get(spec.token, guard=session.guard)
     if spec.text or spec.style or spec.heading_path:
         # A heading_path filter runs after the search, so bounding the walk would
         # bound the wrong list. With an explicit occurrence, occurrence+1 matches
@@ -448,16 +416,27 @@ def resolve(session, spec: TargetSpec) -> Match:
 def inspect_document(session, refresh: bool = False) -> dict:
     """Styles, comments, revisions, bookmarks, content controls, template, protection.
 
-    Read once per document version: the styles scan alone is ~2-3 s. `refresh`
-    re-reads it after a change made by hand in Word.
+    Read once per document version: the styles scan alone is ~2-3 s. The cache
+    carries the revision signature it was read from, so a change made by hand in
+    Word is detected and re-read even without `refresh`. `refresh` forces the
+    read regardless. Title, Author, and the attached template are outside that
+    signature: a hand change to only those needs `refresh`.
     """
     if refresh:
         session.set_inventory(None)
+    fingerprint = session.inventory_revision()
     cached = session.inventory()
-    if cached is not None:
+    if cached is not None and session.inventory_fingerprint() == fingerprint:
         return cached
     payload = _read_inventory(session)
-    session.set_inventory(payload)
+    # A user edit during the scan makes the payload a mix of revisions. Only a
+    # revision that did not move across the whole scan describes the payload;
+    # stamping the post-scan revision would cache mixed data as current and the
+    # next inspect_document would never re-read it.
+    if session.inventory_revision() == fingerprint:
+        session.set_inventory(payload, fingerprint)
+    else:
+        session.set_inventory(None)
     return payload
 
 

@@ -8,7 +8,19 @@ import threading
 from dataclasses import dataclass, field, fields
 from typing import Any
 
-from word_mcp.errors import AmbiguousTarget, InvalidArgument, StaleToken, TargetNotFound
+from pythoncom import com_error
+
+from word_mcp.errors import (
+    MISSING_MEMBER_HRESULTS,
+    AmbiguousTarget,
+    InvalidArgument,
+    StaleToken,
+    TargetNotFound,
+    WordBusy,
+    WordDisconnected,
+    WordMcpError,
+    map_com_error,
+)
 
 MAX_CANDIDATES = 50
 CONTAINERS = {"body", "header", "footer", "footnote", "endnote", "comment"}
@@ -99,6 +111,9 @@ class TokenStore:
 
     def __init__(self, limit: int = 1000) -> None:
         self._items: dict[str, Match] = {}
+        # The thread that minted each token owns its COM range. Teardown uses
+        # this to release only its own ranges in its own apartment.
+        self._owners: dict[str, int] = {}
         self._limit = limit
         self._lock = threading.RLock()
 
@@ -107,11 +122,14 @@ class TokenStore:
             token = match.token or secrets.token_hex(4)
             match.token = token
             self._items[token] = match
+            self._owners[token] = threading.get_ident()
             while len(self._items) > self._limit:
-                self._items.pop(next(iter(self._items)))
+                oldest = next(iter(self._items))
+                self._items.pop(oldest)
+                self._owners.pop(oldest, None)
             return token
 
-    def get(self, token: str) -> Match:
+    def get(self, token: str, guard=None) -> Match:
         with self._lock:
             match = self._items.get(token)
             if match is None:
@@ -119,22 +137,27 @@ class TokenStore:
                     f"Anchor {token} is unknown. Read the document again to get a fresh one."
                 )
         # Validate outside the lock: it performs a COM read on the worker.
-        self.validate(match)
+        # `guard` is the session's retrying COM wrapper; without it (direct
+        # store use) the reads stay raw but the same error rules apply.
+        self.validate(match, guard)
         return match
 
-    def validate(self, match: Match) -> None:
+    def validate(self, match: Match, guard=None) -> None:
         handle = match.handle
         if handle is None:
             return
+        read = guard or (lambda fn: fn())
         try:
-            if handle.Start > handle.End:
+            start = int(read(lambda: handle.Start))
+            end = int(read(lambda: handle.End))
+            if start > end:
                 raise StaleToken(
                     f"Anchor {match.token} no longer covers any content."
                 )
             # Coordinates alone are not identity: Word moves a range with the
             # text, so a token whose text was replaced still has a valid
             # start/end. Compare the text too.
-            current = str(handle.Text).replace("\r", "").replace("\x07", "")
+            current = str(read(lambda: handle.Text)).replace("\r", "").replace("\x07", "")
             if normalise(current) != normalise(match.text):
                 raise StaleToken(
                     f"Anchor {match.token} now holds different text; read again.",
@@ -143,16 +166,75 @@ class TokenStore:
                 )
         except StaleToken:
             raise
-        except Exception as exc:  # the range's document was closed
-            with self._lock:
-                self._items.pop(match.token, None)
-            raise StaleToken(
-                f"Anchor {match.token} is no longer valid; the document changed."
+        except WordBusy as exc:
+            # Word is mid-edit, not the anchor's text. Keep the token so the
+            # caller can retry instead of re-reading a document that did not
+            # change.
+            raise exc
+        except WordDisconnected as exc:
+            # The range cannot be read because Word closed, which says nothing
+            # about whether the anchor's text changed. Reconnecting clears the
+            # token store anyway.
+            raise exc
+        except WordMcpError as exc:
+            if _missing_member(exc):
+                self._evict(match)
+                raise StaleToken(
+                    f"Anchor {match.token} is no longer valid; the document changed."
+                ) from exc
+            # Any other typed failure (an unclassified Word error, a guard
+            # timeout) is not proof that the anchor is stale. Keep it.
+            raise
+        except com_error as exc:
+            # A raw COM failure from direct store use. RPC_E_CALL_REJECTED means
+            # busy, not stale; only an absent member proves the range is gone.
+            mapped = map_com_error(exc)
+            if isinstance(mapped, (WordBusy, WordDisconnected)):
+                raise mapped from exc
+            if _missing_member(mapped):
+                self._evict(match)
+                raise StaleToken(
+                    f"Anchor {match.token} is no longer valid; the document changed."
+                ) from exc
+            raise mapped from exc
+        except Exception as exc:
+            # An unexpected read failure is a server-side problem, not evidence
+            # that the anchor changed. Report it typed and keep the token.
+            raise WordMcpError(
+                f"Could not validate anchor {match.token}: {exc}"
             ) from exc
+
+    def _evict(self, match: Match) -> None:
+        with self._lock:
+            self._items.pop(match.token, None)
+            self._owners.pop(match.token, None)
+
+    def discard_minted_on(self, owner: int) -> int:
+        """Drop the tokens one worker minted, returning how many were removed.
+
+        A session's teardown runs this on its own worker, so each COM range is
+        released in the apartment that created it. It must not clear the whole
+        store: the store is process-wide, and another pinned session's anchors
+        would go stale even though their document never changed.
+        """
+        with self._lock:
+            tokens = [
+                token for token, minted_on in self._owners.items() if minted_on == owner
+            ]
+            for token in tokens:
+                self._items.pop(token, None)
+                self._owners.pop(token, None)
+            return len(tokens)
 
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
+            self._owners.clear()
+
+
+def _missing_member(exc: WordMcpError) -> bool:
+    """Whether a typed Word error means "this member/range is not there"."""
+    return exc.details.get("hresult") in MISSING_MEMBER_HRESULTS
 
 
 def normalise(text: str) -> str:

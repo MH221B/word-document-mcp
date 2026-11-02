@@ -86,21 +86,141 @@ def test_mime_guesses_from_the_part_name():
     assert _mime("image3.bin") == "application/octet-stream"
 
 
-def test_image_source_writes_a_data_uri_to_a_temp_png():
+# ---------------------------------------------------- inventory classification
+
+
+class _Range:
+    def __init__(self, start: int, end: int | None = None):
+        self.Start = start
+        self.End = start + 1 if end is None else end
+        self.Paragraphs = self
+
+    @property
+    def Count(self):
+        return 1
+
+
+class _Collection:
+    def __init__(self, items):
+        self.items = items
+
+    @property
+    def Count(self):
+        return len(self.items)
+
+    def __call__(self, number):
+        return self.items[number - 1]
+
+
+class _Anchor:
+    def __init__(self, start):
+        self.Start = start
+        self.End = start + 1
+
+
+class _Shape:
+    def __init__(self, type_, start, *, fail=False, alt=""):
+        self.Type = type_
+        self.Anchor = _Anchor(start)
+        self.Range = _Range(start)
+        self.AlternativeText = alt
+        self._fail = fail
+
+    @property
+    def Width(self):
+        if self._fail:
+            raise RuntimeError("shape is locked")
+        return 10.0
+
+    @property
+    def Height(self):
+        if self._fail:
+            raise RuntimeError("shape is locked")
+        return 10.0
+
+    @property
+    def Name(self):
+        return "Shape"
+
+
+class _InventoryDoc:
+    def __init__(self, inline, floating):
+        self.InlineShapes = _Collection(inline)
+        self.Shapes = _Collection(floating)
+        self.Content = _Range(0, 200)
+
+    def Range(self, start, end):
+        return _Range(start, end)
+
+
+class _InventorySession:
+    def __init__(self, doc):
+        self._doc = doc
+
+    def doc(self):
+        return self._doc
+
+    def guard(self, fn):
+        return fn()
+
+
+def test_inventory_numbering_skips_non_picture_shapes():
+    from word_mcp.media import document_images
+
+    picture = _Shape(13, 5)
+    text_box = _Shape(17, 8)
+    line = _Shape(9, 9)
+    session = _InventorySession(_InventoryDoc([], [picture, text_box, line]))
+    payload = document_images(session)
+    assert [image["placement"] for image in payload["images"]] == ["floating"]
+    assert payload["floating"] == 1
+    assert payload["other_shapes"] == 2
+    assert payload["unreadable"] == 0
+
+
+def test_one_unreadable_shape_does_not_hide_the_rest():
+    from word_mcp.media import document_images, find_image
+
+    broken = _Shape(13, 6, fail=True)
+    session = _InventorySession(_InventoryDoc([_Shape(3, 2)], [broken]))
+    payload = document_images(session)
+    assert payload["inline"] == 1 and payload["floating"] == 1
+    assert payload["unreadable"] == 1
+    assert payload["images"][0]["readable"] is True
+    assert payload["images"][1]["readable"] is False
+    assert "locked" in payload["images"][1]["error"]
+    with pytest.raises(UnsupportedOnThisBuild):
+        find_image(session, index=payload["images"][1]["image_index"])
+
+
+
+def test_image_source_writes_a_data_uri_to_a_temp_png_and_removes_it():
     from pathlib import Path
 
     from word_mcp.media import image_source
 
     uri = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nx").decode()
-    path = image_source(data=uri)
-    assert Path(path).is_file() and path.endswith(".png")
+    with image_source(data=uri) as path:
+        assert Path(path).is_file() and path.endswith(".png")
+    assert not Path(path).exists(), "the temporary source is not leaked"
+
+
+def test_image_source_yields_a_local_path_unchanged_and_keeps_it(tmp_path):
+    from word_mcp.media import image_source
+
+    local = tmp_path / "dot.png"
+    local.write_bytes(b"\x89PNG\r\n\x1a\nx")
+    with image_source(path=str(local)) as path:
+        assert path == str(local)
+    assert local.exists()
 
 
 def test_image_source_rejects_a_non_https_remote():
     from word_mcp.media import image_source
 
     with pytest.raises(InvalidArgument):
-        image_source(path="http://example.com/a.png")
+        with image_source(path="http://example.com/a.png"):
+            pass
 
 
 @pytest.mark.parametrize("page", [0, 11])

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from word_mcp import context, inspect, media
 from word_mcp.errors import WordMcpError
@@ -54,6 +55,49 @@ def _close_undo(opened: bool) -> bool:
         return False
 
 
+_PRE_WRITE_ERRORS = frozenset({
+    "ambiguous_target",
+    "confirmation_required",
+    "content_loss_refused",
+    "document_ambiguous",
+    "document_not_found",
+    "expect_mismatch",
+    "invalid_argument",
+    "linked_story_refused",
+    "missing_extra",
+    "protected_document",
+    "read_only_document",
+    "stale_token",
+    "target_not_found",
+})
+
+
+def _may_have_written(exc: WordMcpError) -> bool:
+    """Whether a failed mutation can have changed the document.
+
+    A refusal that happens before the first write (a stale target, a missing
+    confirmation, a type error) has not, so advancing the change baseline would
+    silently consume a user edit the caller has not been told about. Anything
+    else - including a busy or disconnected Word - is uncertain until reread.
+
+    The error code alone is not proof: a row or column span delete, or an image
+    marker that went missing after the blocks were written, reports
+    `invalid_argument` after part of the document already changed. Those paths
+    mark the error `partial=True`, and a partial write is always uncertain even
+    when its code normally means "refused before writing".
+
+    `insert_ooxml` measures the target text after a refusal and reports
+    `text_changed`. A format refusal that left the text untouched is pre-write
+    even though `unsupported_on_this_build` is otherwise uncertain; the same
+    code with `text_changed=true` is a partial write.
+    """
+    if exc.details.get("partial"):
+        return True
+    if exc.code == "unsupported_on_this_build" and exc.details.get("text_changed") is False:
+        return False
+    return exc.code not in _PRE_WRITE_ERRORS
+
+
 def mutate(fn: Callable[[], Any], effect: str = "structure", label: str = "word-mcp") -> str:
     """Call a mutating operation, settle the index, then attach `at`.
 
@@ -73,11 +117,19 @@ def mutate(fn: Callable[[], Any], effect: str = "structure", label: str = "word-
         opened = SESSION.begin_undo(label)
         try:
             out = fn()
-        except WordMcpError:
+        except WordMcpError as exc:
+            # A failed write can have changed part of the document. Drop the
+            # caches on the worker. A pre-write refusal moved nothing, so it
+            # must not advance the change baseline past an unseen user edit.
             SESSION.invalidate_index()
+            if _may_have_written(exc):
+                SESSION.advance_context_baseline()
             _close_undo(opened)
             raise
         except BaseException:
+            # Same uncertainty for an unexpected failure.
+            SESSION.invalidate_index()
+            SESSION.advance_context_baseline()
             _close_undo(opened)
             raise
         grouped = _close_undo(opened)
@@ -96,7 +148,10 @@ def mutate(fn: Callable[[], Any], effect: str = "structure", label: str = "word-
     try:
         return json.dumps(SESSION.call_operation(operation), indent=2, default=str)
     except WordMcpError as exc:
-        SESSION.invalidate_index()
+        # No cache mutation here: this runs on the transport thread, and a
+        # timed-out operation may still be running on the worker. The operation
+        # itself invalidates on any error it can observe; a timeout is reported
+        # as an uncertain outcome and the caller must reread.
         return tool_error(exc)
 
 
@@ -192,10 +247,12 @@ def find_text(
     style: str | None = None,
     wildcards: bool = False,
     match_case: bool = False,
-    limit: int = 20,
+    limit: Annotated[
+        int, Field(ge=inspect.FIND_MIN_LIMIT, le=inspect.FIND_MAX_LIMIT)
+    ] = 20,
     whole_word: bool = False,
 ) -> str:
-    """Find matches with context. limit is 1-50; never guesses."""
+    """Find matches with context. limit is an integer from 1 to 50; never guesses."""
     def go():
         limit_value = inspect.check_find_limit(limit)
         spec = inspect.TargetSpec.from_dict({
@@ -386,10 +443,11 @@ def set_cell(
     column: int = 1,
     text: str = "",
     expect: str | None = None,
+    confirm: bool = False,
 ) -> str:
     """Write one table cell, refusing when `expect` no longer matches."""
     return mutate(lambda: structure_ops.set_cell(
-        SESSION, table_index, row, column, text, expect=expect,
+        SESSION, table_index, row, column, text, expect=expect, confirm=confirm,
     ), label="set_cell")
 
 
@@ -461,15 +519,25 @@ def edit_page_layout(
     text: str = "",
     different_first_page: bool | None = None,
     odd_and_even: bool | None = None,
+    confirm: bool = False,
+    expect: str | None = None,
 ) -> str:
-    """Page setup, section breaks, columns, headers and footers, and layout flags."""
+    """Page setup, section breaks, columns, headers and footers, and layout flags.
+
+    `action=header_footer` replaces the whole story's text, so a picture, field
+    or table in it needs `confirm=true`; pass `expect` with the text you last
+    read there to refuse a stale write. `removed` reports what was deleted. A
+    header or footer linked to the previous section is refused with
+    `linked_story_refused`, because writing it would change that earlier
+    section too; the result reports `linked_to_previous` for a direct write.
+    """
     def go():
         spec = inspect.TargetSpec.from_dict(target) if target else None
         return structure_ops.edit_page_layout(
             SESSION, inspect.resolve, action=action, spec=spec, section=section,
             orientation=orientation, points=points, columns=columns, side=side,
             which=which, text=text, different_first_page=different_first_page,
-            odd_and_even=odd_and_even,
+            odd_and_even=odd_and_even, confirm=confirm, expect=expect,
         )
     # page_setup changes the index's sections (page size and orientation), and a
     # section_break changes the body, so both invalidate the index. header_footer
@@ -628,11 +696,22 @@ def edit_annotations(
 
 
 @mcp.tool()
-def insert_ooxml(target: dict, ooxml: str, confirm: bool = False) -> str:
-    """Insert a WordprocessingML fragment at a target. Use for watermarks and shapes."""
+def insert_ooxml(
+    target: dict, ooxml: str, confirm: bool = False, expect: str | None = None
+) -> str:
+    """Insert a WordprocessingML fragment at a target. Use for watermarks and shapes.
+
+    This tool accepts WordprocessingML only, not the custom XML `InsertXML` also
+    takes. `InsertXML` may replace the target's contents, so pass `expect` with
+    the text you last read there: a mismatch refuses the write. A fragment that
+    would remove images, comments, tables, or fields needs `confirm=true`. When
+    the build refuses a WordprocessingML fragment, it returns
+    `unsupported_on_this_build` and says whether the target text changed.
+    """
     def go():
         return ooxml_ops.insert_ooxml(
-            SESSION, HISTORY, inspect.resolve, inspect.TargetSpec.from_dict(target), ooxml, confirm=confirm
+            SESSION, HISTORY, inspect.resolve, inspect.TargetSpec.from_dict(target),
+            ooxml, confirm=confirm, expect=expect,
         )
     return mutate(go)
 

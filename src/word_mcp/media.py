@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 import posixpath
 import tempfile
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -25,6 +27,11 @@ DRAWING = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 MAX_IMAGE_BYTES = 8_000_000
 
+# Word's object-model types. Only actual pictures are images; a text box, a
+# line or a group has no media part and must not be numbered as one.
+MSO_LINKED_PICTURE, MSO_PICTURE, MSO_GROUP = 11, 13, 6
+WD_INLINE_PICTURE, WD_INLINE_LINKED_PICTURE = 3, 4
+
 
 @dataclass
 class ImageRef:
@@ -37,9 +44,11 @@ class ImageRef:
     paragraph: int | None
     anchor_offset: int | None
     image_id: str = ""
+    readable: bool = True
+    error: str = ""
 
     def describe(self) -> dict:
-        return {
+        described = {
             "image_index": self.index,
             "image_id": self.image_id,
             "placement": self.placement,
@@ -48,33 +57,68 @@ class ImageRef:
             "height_points": round(self.height, 2),
             "paragraph": self.paragraph,
             "anchor_offset": self.anchor_offset,
+            "readable": self.readable,
         }
+        if not self.readable:
+            described["error"] = self.error
+        return described
 
 
 def image_index(session) -> list[ImageRef]:
-    """Every image, inline first, numbered from 1, with a stable id.
+    """Every picture, inline first, numbered from 1, with a stable id.
 
     `image_index` is positional, so wrapping moves an image to the floating
     group. `image_id` is derived from the anchor offset and the ordinal among
-    images at that anchor, so it survives the wrap.
+    images at that anchor, so it survives the wrap. Non-picture shapes (text
+    boxes, lines, groups, OLE objects) are not images and are not numbered.
+    A shape whose properties cannot be read is still listed, marked
+    `readable: false`, so one broken shape cannot hide the rest of the
+    inventory; its position keeps the numbering stable.
     """
     doc = session.doc()
     refs: list[ImageRef] = []
     inline_count = int(session.guard(lambda: doc.InlineShapes.Count))
     for number in range(1, inline_count + 1):
         shape = session.guard(lambda n=number: doc.InlineShapes(n))
-        refs.append(_ref(session, shape, number, "inline"))
+        if _shape_type(session, shape, "inline") not in (
+            WD_INLINE_PICTURE,
+            WD_INLINE_LINKED_PICTURE,
+            None,
+        ):
+            continue
+        refs.append(_ref(session, shape, len(refs) + 1, "inline"))
     floating_count = int(session.guard(lambda: doc.Shapes.Count))
     for number in range(1, floating_count + 1):
         shape = session.guard(lambda n=number: doc.Shapes(n))
+        if _shape_type(session, shape, "floating") not in (
+            MSO_PICTURE,
+            MSO_LINKED_PICTURE,
+            None,
+        ):
+            continue
         refs.append(_ref(session, shape, len(refs) + 1, "floating"))
     seen: dict[int, int] = {}
     for ref in refs:
-        anchor = ref.anchor_offset or 0
-        ordinal = seen.get(anchor, 0)
-        seen[anchor] = ordinal + 1
-        ref.image_id = f"{anchor}:{ordinal}"
+        if ref.anchor_offset is None:
+            ref.image_id = f"unreadable:{ref.index}"
+            continue
+        ordinal = seen.get(ref.anchor_offset, 0)
+        seen[ref.anchor_offset] = ordinal + 1
+        ref.image_id = f"{ref.anchor_offset}:{ordinal}"
     return refs
+
+
+def _shape_type(session, shape, placement: str) -> int | None:
+    """The object-model type, or None when this build cannot report it.
+
+    None is deliberately kept in the picture set: refusing to classify a shape
+    must not hide a possible picture, it is marked unreadable by `_ref` if its
+    other properties fail too.
+    """
+    try:
+        return int(session.guard(lambda: shape.Type))
+    except Exception:
+        return None
 
 
 def _ref(session, shape, index: int, placement: str) -> ImageRef:
@@ -86,14 +130,18 @@ def _ref(session, shape, index: int, placement: str) -> ImageRef:
     try:
         alt, width, height, offset = session.guard(_read)
     except Exception as exc:  # a locked or broken shape must not hide the rest
-        raise UnsupportedOnThisBuild(
-            f"Image {index} ({placement}) could not be read.", image_index=index
-        ) from exc
+        return ImageRef(
+            index, placement, shape, "", 0.0, 0.0, None, None,
+            readable=False, error=f"{type(exc).__name__}: {exc}",
+        )
     doc = session.doc()
-    content_end = int(session.guard(lambda: doc.Content.End))
-    paragraph = int(session.guard(
-        lambda: doc.Range(0, min(offset + 1, content_end)).Paragraphs.Count
-    ))
+    try:
+        content_end = int(session.guard(lambda: doc.Content.End))
+        paragraph = int(session.guard(
+            lambda: doc.Range(0, min(offset + 1, content_end)).Paragraphs.Count
+        ))
+    except Exception:
+        paragraph = None
     return ImageRef(index, placement, shape, alt, width, height, paragraph, offset)
 
 
@@ -102,25 +150,49 @@ def find_image(session, index: int | None = None, image_id: str = "") -> ImageRe
     if image_id:
         for ref in refs:
             if ref.image_id == image_id:
-                return ref
+                return _usable(ref)
         raise TargetNotFound(f"There is no image with id {image_id!r}.", images=len(refs))
     if index is None or index < 1 or index > len(refs):
         raise TargetNotFound(f"There is no image {index}.", images=len(refs))
-    return refs[index - 1]
+    return _usable(refs[index - 1])
+
+
+def _usable(ref: ImageRef) -> ImageRef:
+    if not ref.readable:
+        raise UnsupportedOnThisBuild(
+            f"Image {ref.index} ({ref.placement}) could not be read, so it cannot "
+            "be fetched or edited.",
+            image_index=ref.index,
+            image_id=ref.image_id,
+            cause=ref.error,
+        )
+    return ref
 
 
 def document_images(session) -> dict:
     refs = image_index(session)
+    doc = session.doc()
+    inline_total = int(session.guard(lambda: doc.InlineShapes.Count))
+    floating_total = int(session.guard(lambda: doc.Shapes.Count))
+    inline = sum(1 for ref in refs if ref.placement == "inline")
+    floating = sum(1 for ref in refs if ref.placement == "floating")
     return {
         "images": [ref.describe() for ref in refs],
-        "inline": sum(1 for ref in refs if ref.placement == "inline"),
-        "floating": sum(1 for ref in refs if ref.placement == "floating"),
-        "numbering": "inline first, then floating, from 1",
+        "inline": inline,
+        "floating": floating,
+        "unreadable": sum(1 for ref in refs if not ref.readable),
+        "other_shapes": (inline_total - inline) + (floating_total - floating),
+        "numbering": "inline first, then floating, from 1; pictures only",
+        "note": (
+            "Text boxes, lines, groups and other non-picture shapes are not "
+            "images and are not numbered."
+        ),
     }
 
 
 def image_payload(session, ref: ImageRef) -> dict:
     """The image's bytes from the range's Flat OPC package."""
+    _usable(ref)
     if ref.placement == "inline":
         handle = ref.shape.Range
         shape_name = ""
@@ -229,14 +301,36 @@ IMAGE_SUFFIX = {
 ALLOWED_IMAGE_SUFFIXES = set(IMAGE_SUFFIX.values()) | {".jpeg", ".emf", ".wmf"}
 
 
-def image_source(path: str = "", data: str = "") -> str:
-    """A local path Word can open, from a path, base64 or an HTTPS URL.
+@contextmanager
+def image_source(path: str = "", data: str = ""):
+    """Yield a local path Word can open, removing any temporary file afterwards.
 
     `data` accepts a `data:image/...;base64,` URI or raw base64. A data URI
     passed in `path` is accepted too. Remote input is HTTPS-only and the final
     URL after redirects is checked again; a redirect to `http:` or `file:` is
-    refused.
+    refused. A caller-supplied local path is yielded unchanged and never
+    deleted.
     """
+    temporary = _temporary_image_path(path=path, data=data)
+    if temporary is None:
+        local = Path(path)
+        if not local.is_file():
+            raise InvalidArgument(f"Image not found: {path}", source=path)
+        if local.suffix.lower() not in ALLOWED_IMAGE_SUFFIXES:
+            raise InvalidArgument(f"Unsupported image type: {local.suffix}", source=path)
+        yield str(local)
+        return
+    try:
+        yield temporary
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+
+
+def _temporary_image_path(path: str = "", data: str = "") -> str | None:
+    """Write base64 or HTTPS input to a temp file; return its path or None."""
     if not data and path.startswith("data:"):
         data, path = path, ""
     if data:
@@ -258,10 +352,7 @@ def image_source(path: str = "", data: str = "") -> str:
             raise InvalidArgument(
                 f"Image data exceeds {MAX_IMAGE_BYTES} bytes.", bytes=len(raw)
             )
-        handle = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-        handle.write(raw)
-        handle.close()
-        return handle.name
+        return _temp_file(raw, suffix)
 
     if path.startswith("https://"):
         parsed = urlparse(path)
@@ -284,19 +375,20 @@ def image_source(path: str = "", data: str = "") -> str:
             raise InvalidArgument(
                 f"Unsupported remote image type: {suffix or 'none'}.", source=path
             )
-        handle = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-        handle.write(raw)
-        handle.close()
-        return handle.name
+        return _temp_file(raw, suffix)
 
     if path.startswith(("http://", "ftp://", "file://")):
         raise InvalidArgument("Remote images must use https://.", source=path)
-    local = Path(path)
-    if not local.is_file():
-        raise InvalidArgument(f"Image not found: {path}", source=path)
-    if local.suffix.lower() not in ALLOWED_IMAGE_SUFFIXES:
-        raise InvalidArgument(f"Unsupported image type: {local.suffix}", source=path)
-    return str(local)
+    return None
+
+
+def _temp_file(raw: bytes, suffix: str) -> str:
+    handle = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    try:
+        handle.write(raw)
+    finally:
+        handle.close()
+    return handle.name
 
 
 MAX_PAGES = 10
@@ -346,13 +438,42 @@ def _render_payload(image, page: int, dpi: int) -> dict:
     }
 
 
+def _clipboard_sequence() -> int | None:
+    """A number that changes whenever any application writes the clipboard."""
+    try:
+        import win32clipboard
+
+        return int(win32clipboard.GetClipboardSequenceNumber())
+    except Exception:
+        return None
+
+
+def _empty_clipboard() -> bool:
+    """Clear stale clipboard content so a failed copy cannot return an old image."""
+    try:
+        import win32clipboard
+
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+        finally:
+            win32clipboard.CloseClipboard()
+        return True
+    except Exception:
+        return False
+
+
 def page_image(session, page: int = 1, dpi: int = 96) -> dict:
     """Render one page by copying its range as a picture.
 
     Word puts the picture on the clipboard and Pillow reads it back. The
-    selection is moved to the page and then restored with `SetRange`, which
-    keeps a multi-paragraph selection intact. The view, zoom and a temporary
-    bookmark are restored in `finally`, even when rendering fails.
+    selection is saved as a range duplicate and restored with `Select`, so a
+    selection in a header or footer returns to its own story rather than to a
+    body offset. The view and zoom are restored in `finally`, even when
+    rendering fails. The clipboard is emptied before the copy and checked by
+    sequence number afterwards: a stale image from an earlier copy is never
+    reported as this page. It is emptied once more afterwards so the rendered
+    page is not left on the user's clipboard.
     """
     if not 1 <= page <= MAX_PAGES:
         raise InvalidArgument(
@@ -369,33 +490,55 @@ def page_image(session, page: int = 1, dpi: int = 96) -> dict:
 
     app = session.app()
     doc = session.doc()
-    before = session.guard(lambda: (int(app.Selection.Start), int(app.Selection.End)))
+    pages = int(session.guard(lambda: doc.ComputeStatistics(2)))  # wdStatisticPages
+    if page > pages:
+        raise TargetNotFound(
+            f"The document has {pages} page(s); there is no page {page}.",
+            page=page,
+            pages=pages,
+        )
+    saved = session.guard(lambda: app.Selection.Range.Duplicate)
     view = session.guard(lambda: int(doc.ActiveWindow.View.Type))
     zoom = session.guard(lambda: int(doc.ActiveWindow.View.Zoom.Percentage))
-    marker = "__word_mcp_page"
+    selection_restored = False
+    view_restored = False
+    payload: dict | None = None
+    sequence = _clipboard_sequence()
+    _empty_clipboard()
     try:
-        session.guard(
-            lambda: doc.Bookmarks.Add(marker, _page_range(doc, page))
-        )
-        session.guard(lambda: doc.Bookmarks(marker).Range.Select())
+        session.guard(lambda: _page_range(doc, page).Select())
         session.guard(lambda: app.Selection.CopyAsPicture())
-        image = ImageGrab.grabclipboard()
+        after = _clipboard_sequence()
+        try:
+            image = ImageGrab.grabclipboard()
+        except OSError as exc:
+            # Another application can hold the clipboard open; Pillow then fails
+            # to open it at all. That is a rendering-environment failure, not a
+            # server bug, so it is a typed refusal rather than a traceback.
+            raise UnsupportedOnThisBuild(
+                "The desktop clipboard could not be opened, so this page cannot "
+                "be rendered.",
+                reason="clipboard rendering unavailable",
+                cause=str(exc),
+            ) from exc
         if image is None or not hasattr(image, "width"):
             raise UnsupportedOnThisBuild(
                 "This Word build did not render the page to the clipboard.",
                 reason="clipboard rendering unavailable",
             )
-        return _render_payload(image, page, dpi)
+        if sequence is not None and after is not None and after == sequence:
+            raise UnsupportedOnThisBuild(
+                "The clipboard did not change when Word copied the page, so the "
+                "image on it may be stale.",
+                reason="clipboard was not updated",
+            )
+        payload = _render_payload(image, page, dpi)
     finally:
-        try:
-            session.guard(lambda: doc.Bookmarks(marker).Delete())
-        except Exception:
-            pass
+        _empty_clipboard()
         # Restore best-effort: a failed restore must not replace the real error.
-        try:
-            session.guard(lambda: app.Selection.SetRange(before[0], before[1]))
-        except Exception:
-            pass
+        # View first: changing the view can move a selection, and the saved
+        # range's own story must be selected last.
+        view_restored = True
         for restore in (
             lambda: setattr(doc.ActiveWindow.View, "Type", view),
             lambda: setattr(doc.ActiveWindow.View.Zoom, "Percentage", zoom),
@@ -403,4 +546,13 @@ def page_image(session, page: int = 1, dpi: int = 96) -> dict:
             try:
                 session.guard(restore)
             except Exception:
-                pass
+                view_restored = False
+        try:
+            session.guard(lambda: saved.Select())
+            selection_restored = True
+        except Exception:
+            pass
+    if payload is not None:
+        payload["selection_restored"] = selection_restored
+        payload["view_restored"] = view_restored
+    return payload

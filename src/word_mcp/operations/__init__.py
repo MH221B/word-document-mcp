@@ -1,12 +1,19 @@
 """Shared validation for the operation modules."""
 
+from pythoncom import com_error
+
 from word_mcp.addressing import normalise
 from word_mcp.errors import (
+    MISSING_MEMBER_HRESULTS,
     ConfirmationRequired,
     ContentLossRefused,
     ExpectMismatch,
     InvalidArgument,
     TargetNotFound,
+    WordBusy,
+    WordDisconnected,
+    WordMcpError,
+    map_com_error,
 )
 
 DELETE_PARA_THRESHOLD = 1
@@ -61,39 +68,6 @@ def require_confirm(confirm: bool, what: str) -> None:
         raise ConfirmationRequired(f"{what} requires confirm=true.")
 
 
-def caption_paragraph(session, doc, start: int, end: int, position: str):
-    """The paragraph InsertCaption just added, from the anchor's own boundary.
-
-    Word inserts the caption as its own paragraph directly before or after the
-    anchor, so the caption starts at the anchor's old boundary either way: below,
-    at the offset the anchor ended; above, at the offset the anchor began.
-    Scanning every paragraph for the offset only worked for `below`.
-    """
-    point = max(end, 0) if position == "below" else max(start, 0)
-    return session.guard(lambda: doc.Range(point, point).Paragraphs(1).Range)
-
-
-def insert_caption(session, host, label: str, title: str, position: str) -> dict:
-    """Insert a caption paragraph next to `host` and report its text."""
-    doc = session.doc()
-    start = int(session.guard(lambda: host.Start))
-    end = int(session.guard(lambda: host.End))
-    session.guard(
-        lambda: host.InsertCaption(
-            Label=label, Title=title, Position=0 if position == "above" else 1
-        )
-    )
-    caption_para = caption_paragraph(session, doc, start, end, position)
-    session.guard(lambda: setattr(caption_para, "Style", "Caption"))
-    return {
-        "caption_added": True,
-        "label": label,
-        "title": title,
-        "position": position,
-        "text": str(session.guard(lambda: caption_para.Text)).strip(),
-    }
-
-
 def pick(session, collection, index: int, what: str, key: str):
     """The `index`-th item of a collection, or TargetNotFound.
 
@@ -104,6 +78,31 @@ def pick(session, collection, index: int, what: str, key: str):
     if index < 1 or index > count:
         raise TargetNotFound(f"There is no {what} {index}.", **{key: count})
     return session.guard(lambda: collection(index))
+
+
+def paragraph_end(session, handle):
+    """A collapsed range just after the target paragraph's text.
+
+    Word's `AddPicture` and `Tables.Add` replace whatever text the range they
+    are given covers. Passing the resolved match range straight in therefore
+    deleted the target: an insert silently became a replace. A picture or a
+    table anchored to a target belongs after that target's paragraph, so the
+    paragraph itself is collapsed to its last content position and no text is
+    removed.
+
+    The paragraph range is duplicated instead of being rebuilt with
+    `doc.Range()`, because a header or footer has its own offset space. `End`
+    of a paragraph is the start of the next one, so one character is trimmed;
+    that also keeps the point inside the last paragraph, where `End` itself is
+    out of range.
+    """
+    paragraph = session.guard(lambda: handle.Paragraphs(1).Range)
+    point = session.guard(lambda: paragraph.Duplicate)
+    start = int(session.guard(lambda: point.Start))
+    end = int(session.guard(lambda: point.End))
+    offset = max(start, end - 1)
+    session.guard(lambda: point.SetRange(offset, offset))
+    return point
 
 
 def note_span(session, rng, container: str = "body") -> None:
@@ -124,6 +123,25 @@ def note_span(session, rng, container: str = "body") -> None:
 
 PROTECTED_COLLECTIONS = ("InlineShapes", "ShapeRange", "Comments", "Tables", "Fields")
 SECTION_BREAK = "\x0c"
+WD_MAIN_TEXT_STORY = 1  # wdStoryTypeMainText
+
+
+def _is_main_text_story(session, rng) -> bool:
+    """Whether `rng` lives in the main text story.
+
+    Comments can only be added to the main story, so `Range.Comments` is
+    meaningless there and Word raises "The specified range is not from the
+    correct document or story" for a header, footer, note or text-box range.
+    Deriving this from the range itself gives every caller the same guard; a
+    module-level flag only worked for the one call site that remembered it.
+
+    A stand-in range that does not expose `StoryType` is treated as body, so the
+    comment guard still applies rather than silently disappearing.
+    """
+    try:
+        return int(session.guard(lambda: rng.StoryType)) == WD_MAIN_TEXT_STORY
+    except AttributeError:
+        return True
 
 
 def story_text(value: str) -> str:
@@ -154,30 +172,80 @@ def check_expect(session, rng, expect: str | None) -> None:
         )
 
 
-def _count(session, fn) -> int:
-    """A collection count, or 0 where Word does not expose it for this range."""
+def _count(session, fn, optional: bool = False) -> int:
+    """A collection count, or 0 only when the member is genuinely absent.
+
+    ``optional`` marks a collection this build may not expose at all, such as
+    ``Range.ShapeRange`` on older builds; a missing member there means zero, not
+    a failure. Every other failure - Word busy, disconnected, an unreadable
+    range, an unexpected exception - is passed on as a typed domain error. A
+    removal check must never treat an unreadable range as empty.
+    """
     try:
         return int(session.guard(fn))
-    except Exception:
-        return 0
+    except AttributeError as exc:
+        if optional:
+            return 0
+        raise WordMcpError(
+            "Could not inspect the range for protected content: a required "
+            "collection is not exposed.",
+            optional=optional,
+        ) from exc
+    except WordBusy:
+        raise
+    except WordDisconnected:
+        raise
+    except WordMcpError as exc:
+        if optional and exc.details.get("hresult") in MISSING_MEMBER_HRESULTS:
+            return 0
+        raise
+    except com_error as exc:
+        mapped = map_com_error(exc)
+        if isinstance(mapped, (WordBusy, WordDisconnected)):
+            raise mapped from exc
+        if optional and mapped.details.get("hresult") in MISSING_MEMBER_HRESULTS:
+            return 0
+        raise mapped from exc
+    except Exception as exc:
+        raise WordMcpError(
+            f"Could not inspect the range for protected content: {exc}"
+        ) from exc
 
 
-def inspect_removal(session, rng, confirm: bool = False) -> dict:
+def inspect_removal(
+    session, rng, confirm: bool = False, *, tables_owner=None,
+) -> dict:
     """What deleting this range would destroy, and whether that needs consent.
 
     A text revert cannot restore an image, comment, table, field or section
     break, so those need an explicit confirm. A section break is refused even
     with confirm: deleting it merges two sections and there is no local tool
     that restores the page setup.
+
+    `tables_owner` overrides where the table count is read. A table cell's
+    `Range.Tables` reports the table that contains the cell, which overwriting
+    the cell does not destroy; `Cell.Tables` reports the tables nested inside
+    the cell, which it does. Callers that overwrite a cell pass the cell as
+    `tables_owner` so the containing table is not a false positive while a
+    nested table is still refused without confirm.
+
+    Comments are counted only in the main text story. Word refuses
+    `Range.Comments` in a header, footer, note or text-box story ("The
+    specified range is not from the correct document or story") and refuses to
+    add a comment outside the main story, so those stories hold no comment
+    content to remove. The story comes from the range's own `StoryType`, so
+    every caller gets the guard without passing a flag.
     """
     text = str(session.guard(lambda: rng.Text))
+    owner = rng if tables_owner is None else tables_owner
+    guard_comments = _is_main_text_story(session, rng)
     found = {
         "characters": len(text),
         "paragraphs": text.count("\r"),
         "images": _count(session, lambda: rng.InlineShapes.Count)
-        + _count(session, lambda: rng.ShapeRange.Count),
-        "comments": _count(session, lambda: rng.Comments.Count),
-        "tables": _count(session, lambda: rng.Tables.Count),
+        + _count(session, lambda: rng.ShapeRange.Count, optional=True),
+        "comments": _count(session, lambda: rng.Comments.Count) if guard_comments else 0,
+        "tables": _count(session, lambda: owner.Tables.Count),
         "fields": _count(session, lambda: rng.Fields.Count),
         "section_breaks": text.count(SECTION_BREAK),
     }

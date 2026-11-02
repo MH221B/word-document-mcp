@@ -18,10 +18,13 @@ from word_mcp.errors import (
     ExpectMismatch,
     InvalidArgument,
     TargetNotFound,
+    UnsupportedOnThisBuild,
 )
+from word_mcp.history import ChangeStack
 from word_mcp.markdown import Rendered, render
 from word_mcp.operations import inspect_removal
 from word_mcp.operations import markdown as markdown_ops
+from word_mcp.operations import ooxml as ooxml_ops
 
 pytestmark = pytest.mark.integration
 
@@ -260,6 +263,144 @@ def test_live_markdown_cursor_replaces_a_selection_only_with_confirm(markdown_do
     texts = _texts(session)
     assert "cursor replacement" in texts
     assert "Body paragraph one." not in texts
+
+
+def test_live_markdown_cursor_selection_runs_the_removal_guard(markdown_document):
+    """A confirmed cursor replacement deletes the selection. Deleting a section
+    break merges two sections and cannot be undone locally, so it is refused
+    even with confirm; the document is untouched."""
+    session = markdown_document.session
+
+    def select_across_the_break():
+        doc = session.doc()
+        app = session.app()
+        tail = inspect.resolve(session, inspect.TargetSpec(text="Tail body.")).handle
+        final = inspect.resolve(session, inspect.TargetSpec(text="Final")).handle
+        # The break is its own paragraph between the body and "Final", so the
+        # selection runs up to the start of "Final" to include it.
+        app.Selection.SetRange(int(tail.Start), int(final.Start))
+        return (
+            int(app.Selection.Start),
+            int(app.Selection.End),
+            str(doc.Content.Text),
+        )
+
+    start, stop, body_before = session.call_operation(select_across_the_break)
+    assert stop > start, "the selection is not empty"
+
+    with pytest.raises(ContentLossRefused) as caught:
+        _grouped(
+            session,
+            lambda: markdown_ops.insert_markdown(
+                session, None, None, "cursor replacement", placement="cursor",
+                confirm=True,
+            ),
+        )
+    assert caught.value.details["section_breaks"] == 1
+    assert str(session.call_operation(lambda: session.doc().Content.Text)) == body_before
+    assert session.call_operation(
+        lambda: int(session.doc().Sections.Count)
+    ) == 2, "the sections were not merged"
+
+
+def test_live_markdown_cursor_reports_what_a_confirmed_replacement_removes(
+    markdown_document,
+):
+    session = markdown_document.session
+
+    # The Body section's picture is its own paragraph; select that paragraph
+    # exactly, so the replacement deletes it.
+    def select_picture():
+        doc = session.doc()
+        app = session.app()
+        bounds = sections.resolve_section(session, text="Body")
+        rest = doc.Range(bounds.body_start, bounds.body_end)
+        pictures = list(rest.InlineShapes)
+        assert len(pictures) == 1, "the Body section carries one picture"
+        rng = pictures[0].Range
+        paragraph = rng.Paragraphs(1).Range
+        app.Selection.SetRange(int(paragraph.Start), int(paragraph.End) - 1)
+        return (
+            int(app.Selection.Start),
+            int(app.Selection.End),
+            int(doc.InlineShapes.Count),
+            str(doc.Content.Text),
+        )
+
+    start, stop, images_before, body_before = session.call_operation(select_picture)
+    assert stop > start
+
+    with pytest.raises(ConfirmationRequired):
+        _grouped(
+            session,
+            lambda: markdown_ops.insert_markdown(
+                session, None, None, "cursor replacement", placement="cursor",
+            ),
+        )
+    assert str(session.call_operation(lambda: session.doc().Content.Text)) == body_before
+
+    result = _grouped(
+        session,
+        lambda: markdown_ops.insert_markdown(
+            session, None, None, "cursor replacement", placement="cursor",
+            confirm=True,
+        ),
+    )
+    assert result["replaced_selection"] == stop - start
+    assert result["removed"]["images"] == 1, (
+        "confirm authorises the removal, but the count is reported"
+    )
+    assert session.call_operation(
+        lambda: int(session.doc().InlineShapes.Count)
+    ) == images_before - 1
+
+
+def test_live_markdown_cursor_refuses_a_selection_from_another_document(
+    markdown_document,
+):
+    """Application.Selection belongs to the active window. With another document
+    active, its offsets describe different text, so the cursor placement must
+    refuse before reading that selection or deleting in the pinned document."""
+    session = markdown_document.session
+    opened = {}
+
+    def open_and_select():
+        app = session.app()
+        other = app.Documents.Add()
+        other.Content.Text = "Another document text."
+        other.Activate()
+        app.Selection.SetRange(2, 5)
+        opened["name"] = str(other.Name)
+        return str(session.doc().Content.Text), str(app.ActiveDocument.FullName)
+
+    def close_other():
+        app = session.app()
+        for document in list(app.Documents):
+            if str(document.Name) == opened.get("name"):
+                document.Close(SaveChanges=0)
+
+    try:
+        body_before, active_path = session.call_operation(open_and_select)
+        assert active_path.casefold() != str(markdown_document.path).casefold()
+
+        with pytest.raises(InvalidArgument) as refused:
+            _grouped(
+                session,
+                lambda: markdown_ops.insert_markdown(
+                    session, None, None, "cursor replacement",
+                    placement="cursor", confirm=True,
+                ),
+            )
+
+        assert refused.value.details["active_document"] == active_path
+        assert refused.value.details["pinned_document"].casefold() == (
+            str(markdown_document.path).casefold()
+        )
+        assert str(
+            session.call_operation(lambda: session.doc().Content.Text)
+        ) == body_before, "the pinned document was not written to"
+    finally:
+        session.call_operation(close_other)
 
 
 def test_live_markdown_replacement_refuses_images_and_comments(markdown_document):
@@ -626,3 +767,204 @@ def test_live_markdown_expect_guard_refuses_a_stale_section(markdown_document):
             ),
         )
     assert _body_text(session, "Body") == before
+
+
+def test_live_markdown_existing_marker_text_is_never_touched(markdown_document, tmp_path):
+    session = markdown_document.session
+    image = tmp_path / "dot.png"
+    image.write_bytes(DOT_PNG)
+    literal = "[[word-mcp-image-1]]"
+    session.call_operation(lambda: setattr(session.doc().Range(0, 0), "Text", literal + "\r"))
+    before_images = session.call_operation(lambda: int(session.doc().InlineShapes.Count))
+
+    result = _grouped(
+        session,
+        lambda: markdown_ops.insert_markdown(
+            session, inspect.resolve, inspect.TargetSpec(text="Intro body."),
+            f"text\n\n![dot]({image.as_posix()})\n", placement="after",
+        ),
+    )
+    assert result["images_inserted"] == 1
+    assert session.call_operation(
+        lambda: int(session.doc().InlineShapes.Count)
+    ) == before_images + 1
+    body = str(session.call_operation(lambda: session.doc().Content.Text))
+    assert literal in body, "text that looks like a marker is user content"
+    assert "word-mcp-image-" not in body.replace(literal, "")
+
+
+def test_live_markdown_refuses_a_target_in_another_story(markdown_document):
+    session = markdown_document.session
+
+    def prepare_header():
+        header = session.doc().Sections(1).Headers(1)
+        header.Range.Text = "Header anchor"
+        return str(session.doc().Content.Text)
+
+    body_before = session.call_operation(prepare_header)
+    with pytest.raises(InvalidArgument) as refused:
+        _grouped(
+            session,
+            lambda: markdown_ops.insert_markdown(
+                session, inspect.resolve,
+                inspect.TargetSpec(text="Header anchor", container="header"),
+                "header insert", placement="after",
+            ),
+        )
+    assert refused.value.details["container"] == "header"
+    assert str(session.call_operation(lambda: session.doc().Content.Text)) == body_before
+
+    def select_header():
+        session.doc().Sections(1).Headers(1).Range.Select()
+        return str(session.doc().Content.Text)
+
+    body_before = session.call_operation(select_header)
+    with pytest.raises(InvalidArgument):
+        _grouped(
+            session,
+            lambda: markdown_ops.insert_markdown(
+                session, None, None, "cursor insert", placement="cursor"
+            ),
+        )
+    assert str(session.call_operation(lambda: session.doc().Content.Text)) == body_before
+
+
+def test_live_markdown_replace_section_does_not_delete_a_table_before_writing(
+    markdown_document, monkeypatch
+):
+    session = markdown_document.session
+    session.call_operation(
+        lambda: (
+            lambda bounds: session.doc().Tables.Add(
+                session.doc().Range(bounds.body_start, bounds.body_start), 2, 2
+            )
+        )(sections.resolve_section(session, text="Body"))
+    )
+    body_before = _body_text(session, "Body")
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("simulated write failure")
+
+    monkeypatch.setattr(markdown_ops, "_write_blocks", fail)
+    with pytest.raises(RuntimeError):
+        _grouped(
+            session,
+            lambda: markdown_ops.replace_section(
+                session, "Body", None, "replacement", confirm=True
+            ),
+        )
+    assert session.call_operation(lambda: int(session.doc().Tables.Count)) == 1
+    assert _body_text(session, "Body") == body_before
+
+
+def test_live_markdown_replace_section_enforces_the_block_limit(markdown_document):
+    session = markdown_document.session
+    before = _body_text(session, "Body")
+    markdown_text = "\n\n".join(f"line {number}" for number in range(201))
+    with pytest.raises(InvalidArgument) as refused:
+        _grouped(
+            session,
+            lambda: markdown_ops.replace_section(
+                session, "Body", None, markdown_text, confirm=True
+            ),
+        )
+    assert refused.value.details == {"blocks": 201, "max_blocks": 200}
+    assert _body_text(session, "Body") == before
+
+
+def test_live_markdown_heading_preserved_is_measured_not_assumed(
+    markdown_document, monkeypatch
+):
+    session = markdown_document.session
+    original = markdown_ops._write_blocks
+
+    def destructive(session, doc, start, blocks, *, append):
+        end = original(session, doc, start, blocks, append=append)
+        bounds = sections.resolve_section(session, text="Body")
+        doc.Range(bounds.heading_start, bounds.heading_end).Text = "BODY"
+        return end
+
+    monkeypatch.setattr(markdown_ops, "_write_blocks", destructive)
+    result = _grouped(
+        session,
+        lambda: markdown_ops.replace_section(
+            session, "Body", None, "replacement body", confirm=True
+        ),
+    )
+    assert result["heading_preserved"] is False, "a changed heading is not preserved"
+    assert result["heading_text"] == "BODY"
+
+
+def test_live_insert_ooxml_guards_and_reports_this_build(markdown_document):
+    session = markdown_document.session
+    match = session.call_operation(
+        lambda: inspect.resolve(session, inspect.TargetSpec(text="Body paragraph one."))
+    )
+    before = str(session.call_operation(lambda: match.handle.Text.strip()))
+    fragment = (
+        '<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:r><w:t>OOXML</w:t></w:r></w:p>"
+    )
+    with pytest.raises(ExpectMismatch):
+        session.call_operation(
+            lambda: ooxml_ops.insert_ooxml(
+                session, ChangeStack(), inspect.resolve,
+                inspect.TargetSpec(text="Body paragraph one."), fragment,
+                confirm=True, expect="not the paragraph",
+            )
+        )
+    assert str(session.call_operation(lambda: match.handle.Text.strip())) == before
+
+    with pytest.raises(UnsupportedOnThisBuild) as refused:
+        session.call_operation(
+            lambda: ooxml_ops.insert_ooxml(
+                session, ChangeStack(), inspect.resolve,
+                inspect.TargetSpec(text="Body paragraph one."), fragment,
+                confirm=True,
+            )
+        )
+    assert refused.value.details["text_changed"] is False
+    assert str(session.call_operation(lambda: match.handle.Text.strip())) == before
+
+
+def test_live_markdown_replace_section_inserts_an_image_after_deleting_the_body(
+    markdown_document, tmp_path
+):
+    session = markdown_document.session
+    image = tmp_path / "dot.png"
+    image.write_bytes(DOT_PNG)
+    before_images = session.call_operation(lambda: int(session.doc().InlineShapes.Count))
+    result = _grouped(
+        session,
+        lambda: markdown_ops.replace_section(
+            session, "Body", None,
+            f"replacement\n\n![dot]({image.as_posix()} \"1 cm\")\n", confirm=True,
+        ),
+    )
+    assert result["images_inserted"] == 1
+    assert result["order_verified"] is True
+    assert result["heading_preserved"] is True
+    assert session.call_operation(
+        lambda: int(session.doc().InlineShapes.Count)
+    ) == before_images, "the old body image was removed and the new one inserted"
+    body = _body_text(session, "Body")
+    assert "replacement" in body and "/" in body
+    assert "[[word-mcp-image" not in body
+
+
+def test_live_markdown_replace_heading_and_insert_an_image(markdown_document, tmp_path):
+    session = markdown_document.session
+    image = tmp_path / "dot.png"
+    image.write_bytes(DOT_PNG)
+    result = _grouped(
+        session,
+        lambda: markdown_ops.replace_section(
+            session, "Body", None,
+            f"## Body renamed\n\n![dot]({image.as_posix()} \"1 cm\")\n",
+            confirm=True, replace_heading=True,
+        ),
+    )
+    assert result["heading_replaced"] is True
+    assert result["heading_preserved"] is False
+    assert result["images_inserted"] == 1
+    assert _body_text(session, "Body renamed").strip() == "/"

@@ -11,7 +11,6 @@ import pytest
 
 from word_mcp.errors import InvalidArgument, MissingExtra
 from word_mcp.markdown import (
-    PlannedImage,
     _table_xml,
     paragraph,
     render,
@@ -144,10 +143,11 @@ def test_7a_combined_document_preserves_source_order():
         '![p](p.png "3 cm")\n'
     )
     rendered = render(markdown_text, _styles())
-    assert rendered.blocks == [
+    assert rendered.blocks[:9] == [
         "Title", "Intro bold.", "one", "two", "first", "second",
-        "quote", "code", "figure", "[[word-mcp-image-1]]",
+        "quote", "code", "figure",
     ]
+    assert rendered.blocks[9].startswith("[[word-mcp-image-")
     assert rendered.kinds == [
         "heading", "paragraph", "paragraph", "paragraph", "paragraph",
         "paragraph", "paragraph", "code", "paragraph", "paragraph",
@@ -155,7 +155,11 @@ def test_7a_combined_document_preserves_source_order():
     assert len(rendered.tables) == 1
     assert rendered.images[0].width_cm == 3.0
     table_at = rendered.xml.index("<w:tbl>")
-    assert rendered.xml.index("figure") < table_at < rendered.xml.index("[[word-mcp-image-1]]")
+    assert (
+        rendered.xml.index("figure")
+        < table_at
+        < rendered.xml.index(rendered.blocks[9])
+    )
 
 
 # ------------------------------------------------------- 7b: lists, code, captions
@@ -274,15 +278,14 @@ def test_7c_table_cells_keep_only_the_plain_link_text():
 
 def test_7c_image_alone_is_planned_with_its_centimetre_width():
     rendered = render('![chart](chart.png "7.5 cm")\n', _styles())
-    assert rendered.images == [
-        PlannedImage(
-            marker="[[word-mcp-image-1]]",
-            source="chart.png",
-            alt="chart",
-            width_cm=7.5,
-        )
-    ]
-    assert rendered.blocks == ["[[word-mcp-image-1]]"]
+    assert len(rendered.images) == 1
+    image = rendered.images[0]
+    assert image.marker.startswith("[[word-mcp-image-")
+    assert image.marker.endswith("-1]]")
+    assert image.source == "chart.png"
+    assert image.alt == "chart"
+    assert image.width_cm == 7.5
+    assert rendered.blocks == [image.marker]
     assert rendered.xml.count("<w:p>") == 1
 
 
@@ -296,11 +299,16 @@ def test_7c_image_with_text_in_the_same_paragraph_is_rejected():
 
 def test_7c_two_images_get_distinct_markers():
     rendered = render("![a](a.png)\n\n![b](b.png)\n", _styles())
-    assert [image.marker for image in rendered.images] == [
-        "[[word-mcp-image-1]]",
-        "[[word-mcp-image-2]]",
-    ]
-    assert rendered.blocks == ["[[word-mcp-image-1]]", "[[word-mcp-image-2]]"]
+    markers = [image.marker for image in rendered.images]
+    assert len(markers) == 2 and markers[0] != markers[1]
+    assert all(marker.startswith("[[word-mcp-image-") for marker in markers)
+    assert rendered.blocks == markers
+
+
+def test_7c_markers_are_unique_per_render_so_document_text_cannot_collide():
+    first = render("![a](a.png)\n", _styles())
+    second = render("![a](a.png)\n", _styles())
+    assert first.images[0].marker != second.images[0].marker
 
 
 def test_7c_image_size_accepts_centimetres_only():
@@ -412,14 +420,21 @@ def test_7d_block_plan_preserves_styles_runs_and_header_rows():
 
 
 def test_7d_validate_ooxml_rejects_non_markup():
+    from word_mcp.errors import InvalidArgument
     from word_mcp.operations.ooxml import validate_ooxml
 
     validate_ooxml("<w:p/>")
-    validate_ooxml('<w:body xmlns:w="http://x"/>')
+    validate_ooxml(
+        '<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'
+    )
     with pytest.raises(InvalidArgument):
         validate_ooxml("plain text")
     with pytest.raises(InvalidArgument):
         validate_ooxml("<p/>")
+    with pytest.raises(InvalidArgument):
+        validate_ooxml("<w:p><w:r>")
+    with pytest.raises(InvalidArgument):
+        validate_ooxml('<w:body xmlns:w="http://example.com/not-wordml"/>')
 
 
 def test_7e_malformed_markup_is_a_typed_refusal():
@@ -429,3 +444,39 @@ def test_7e_malformed_markup_is_a_typed_refusal():
     with pytest.raises(InvalidArgument) as caught:
         _rendered_blocks(Rendered(xml="<w:p><w:r>", blocks=["x"]))
     assert "not well formed" in caught.value.message
+
+
+def test_7e_the_post_write_table_read_stays_off_wordopenxml(monkeypatch):
+    """The read-back runs inside the undo record. Reading `WordOpenXML` there
+    flushes the record on this build, which would split the compound write, so
+    `_table_texts` must ask for Word's cell-address grid instead."""
+    from word_mcp import context
+    from word_mcp.operations.markdown import _table_texts
+
+    seen = []
+
+    def recording_matrix(session, table, ooxml=True):
+        seen.append(ooxml)
+        return [["cell"]]
+
+    monkeypatch.setattr(context, "table_matrix", recording_matrix)
+
+    class _Tables:
+        def __iter__(self):
+            return iter([object(), object()])
+
+    class _Range:
+        Tables = _Tables()
+
+    class _Doc:
+        Content = type("C", (), {"End": 100})()
+
+        def Range(self, start, end):
+            return _Range()
+
+    class _Session:
+        def guard(self, fn):
+            return fn()
+
+    assert _table_texts(_Session(), _Doc(), 0, 2) == [[["cell"]], [["cell"]]]
+    assert seen == [False, False], "a post-write read never asks for OOXML"

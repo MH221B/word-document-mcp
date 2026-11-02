@@ -54,9 +54,12 @@ connect_document        pin one open document
                         properties
   find_text             search for text, and get candidate tokens
   read_range            read a target, optionally with its formatting
+  document_context      the whole document as numbered Markdown, bounded, with continuation
+  read_paragraphs       one 1-based paragraph range, optionally with styles
+  document_changes      paragraph changes since the last context read
   read_tables           every table, or one, as a 2-D cell matrix
   get_formatting        font and paragraph values, and deviations_from_style
-  set_cell              write one table cell, guarded by `expect`
+  set_cell              write one table cell, guarded by `expect` and `confirm`
   edit_text             insert, replace, or delete, then report the new range as
                         `at`
   insert_markdown       Markdown at a target, a section end, or the cursor
@@ -67,7 +70,9 @@ connect_document        pin one open document
 A `target` names what to act on. A `token` from an earlier read is the most
 precise form, and it stays valid until the document changes. You can also target
 by `text`, by `style`, by `heading_path`, or by `occurrence`. Ambiguity is never
-guessed. The server returns the candidates instead.
+guessed. The server returns the candidates instead. A `word_busy` error does not
+make a token stale: retry it once Word is free. `stale_token` means the anchored
+text changed or the range disappeared.
 
 One pass looks like this.
 
@@ -106,7 +111,21 @@ both caches re-read
 An edit that can describe the span it changed patches the index in place. An edit
 that cannot drops the index, and dropping the index drops the inventory with it.
 An edit that only changes the inventory keeps the index, and the next
-`inspect_document` re-reads the inventory.
+`inspect_document` re-reads the inventory. The inventory records a cheap revision
+signature: body length plus comment, bookmark, revision, and content-control
+counts, track-changes state, and protection. `inspect_document` re-reads when
+that signature changes, so a hand edit or a comment/bookmark/revision/control
+change is noticed without `refresh`. Building an index drops the inventory only
+when the signature disagrees; a cold build with a matching signature keeps it, so
+the outline-then-inspect path does not pay for a second slow read. A hand change
+to Title, Author, or the attached template is outside that signature: pass
+`refresh=true` to see it. A body edit that keeps every scalar unchanged is still
+invisible.
+
+Before a destructive edit, the server counts images, comments, tables, fields,
+and section breaks in the target. A section break is refused outright; the rest
+need `confirm=true`. If Word cannot report one of those collections, the check
+fails closed: the write is refused rather than assumed safe.
 
 A restyle you make by hand in Word is invisible to the index. Pass
 `document_outline(refresh=true)` to force a rebuild.
@@ -114,12 +133,13 @@ A restyle you make by hand in Word is invisible to the index. Pass
 ## Tests
 
     uv run pytest                    # unit tests, no Word needed
-    uv run pytest -m integration     # needs Word open with samples/plain.docx
+    uv run pytest -m integration     # needs Word; uses disposable copies
 
-The integration tests edit the open sample document. The last test saves a
-temporary copy and puts the original back. To start from a clean sample, close the
-document in Word, run `uv run python samples/make_samples.py`, then reopen
-`samples/plain.docx`.
+The live suite starts its own hidden Word instance and each write test opens a
+fresh temp copy of `samples/plain.docx`. No open user document and no tracked
+sample is edited, and every proxy is created and used on a COM worker rather
+than the pytest thread. To rebuild the sample, run
+`uv run python samples/make_samples.py`.
 
 ## Manual checks
 
@@ -178,14 +198,34 @@ Each item below was checked against the sample document.
   argument is not reachable from a container, so a container always means the
   primary header or footer. `edit_page_layout("header_footer", which="first_page")`
   writes a first-page header that no container can read back.
-- `read_tables` places a merged cell once, at Word's own origin, reports the
-  grid positions Word will not address as `merged_positions`, and returns an
-  empty string there. A row, column, sort, shading, or column-width action on a
-  table with merged cells is refused with `merged_positions`, because Word does
-  not expose every grid position after a merge. `delete_table` and every row or
-  column deletion call the removal guard, so they need `confirm=true`; a row or
-  column range always includes its containing table, which the guard reports as
+- `edit_page_layout("header_footer")` replaces the story's whole text. A picture,
+  field, or table in that story needs `confirm=true`, and `removed` reports what
+  the confirmed write deleted; `expect` refuses a stale story. A header or
+  footer linked to the previous section is refused with `linked_story_refused`
+  even with `confirm=true`, because the write would land in the earlier
+  section's shared story; edit that section directly, or unlink it in Word
+  first. A successful write to an unlinked story returns
+  `linked_to_previous: false`. Word
+  cannot store comments outside the main story, so `removed.comments` is 0 for a
+  header or footer.
+- `read_tables` places cells on the visual grid: a horizontally merged cell
+  fills its first column and leaves the columns it spans empty, and the OOXML
+  `gridSpan`/`vMerge` decides where the next cell really sits. `grid_source` is
+  `ooxml_grid_spans` when Word supplied those spans, or `cell_addresses` when it
+  did not; in that fallback the matrix is Word's compressed cell addresses.
+  `merged_positions` are the grid positions a merge covers and
+  `word_unaddressable` names visual positions whose compressed address Word
+  itself refuses. Row, column, sort, and column-width actions refuse a table
+  with a merge Word cannot address, and a merged-away position is refused rather
+  than written to a neighbouring cell. `delete_table` and every row or column
+  deletion call the removal guard, so they need `confirm=true`; a row or column
+  range always includes its containing table, which the guard reports as
   `tables: 1`.
+- `document_images` numbers pictures only. Text boxes, lines, groups, and OLE
+  objects are counted in `other_shapes` and are not addressable. A picture whose
+  properties Word cannot read is still listed, with `readable: false` and an
+  `error`, so it neither disappears nor blocks the rest; `get_image` and
+  `edit_media` refuse it with `unsupported_on_this_build`.
 - Only the newest change reverts, in reverse order, and only a change that reports
   an `operation_id` is recorded. These tools report one: `edit_text`,
   `format_text`, `manage_style("apply")`, `insert_ooxml`, and each entry of
@@ -193,7 +233,21 @@ Each item below was checked against the sample document.
   `edit_page_layout`, `edit_fields`, `manage_list`, `edit_media`, `edit_links`,
   `edit_annotations`, `edit_content_controls`. Revert restores text and formatting.
   It does not restore deleted images, fields, or comments.
-- `find_text` returns at most 50 matches, whatever `limit` says.
+- `find_text` accepts `limit` from 1 to 50 and returns at most that many matches.
+  The tool schema publishes the same bounds, and a value outside them is an
+  `invalid_argument` before any search runs. `whole_word=true` uses Word's own
+  whole-word search.
+- `insert_ooxml` accepts WordprocessingML only. `Range.InsertXML` also accepts
+  custom XML (Microsoft documents its argument as "any valid custom XML"), and
+  the documented custom-XML example inserts on this build; `insert_ooxml`
+  refuses that form with `invalid_argument` before Word is called. On this Word
+  16.0 build a valid WordprocessingML fragment is refused with
+  `unsupported_on_this_build` and "XML markup cannot be inserted in the
+  specified location", so the refusal is about the format, not `InsertXML` as a
+  whole. A busy, disconnected, or protected Word keeps its own typed error
+  instead of being relabelled. When that refusal changed no text, the change
+  baseline stays put so the caller's next read still reports its own unseen
+  edit.
 - `resolve_comment` does not work on this Word build. It returns `word_error` with
   Word's message "This command is not available". Adding, replying to, and deleting
   comments all work.

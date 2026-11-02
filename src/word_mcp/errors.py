@@ -2,6 +2,12 @@
 
 RPC_E_CALL_REJECTED = 0x80010001 - 0x100000000  # -2147418111
 RPC_E_DISCONNECTED = 0x80010108 - 0x100000000  # -2147417848
+# DISP_E_MEMBERNOTFOUND and Word's "The requested member of the collection does
+# not exist" (5941). A range or collection that this build does not expose answers
+# with one of these; it says the member is absent, not that Word failed.
+DISP_E_MEMBERNOTFOUND = 0x80020003 - 0x100000000  # -2147352573
+WORD_MEMBER_NOT_FOUND = 0x800A1735 - 0x100000000  # -2146824395
+MISSING_MEMBER_HRESULTS = (DISP_E_MEMBERNOTFOUND, WORD_MEMBER_NOT_FOUND)
 
 
 class WordMcpError(Exception):
@@ -72,6 +78,12 @@ class ContentLossRefused(WordMcpError):
     code = "content_loss_refused"
 
 
+class LinkedStoryRefused(WordMcpError):
+    """A write that would land in an earlier section's shared header or footer."""
+
+    code = "linked_story_refused"
+
+
 class MissingExtra(WordMcpError):
     code = "missing_extra"
 
@@ -123,4 +135,4 @@ def map_com_error(exc: BaseException) -> WordMcpError:
             "Word refused the macro path. Enable Trust access to the VBA "
             "project object model, or keep using the COM path."
         )
-    return WordMcpError(f"Word returned an error: {exc}")
+    return WordMcpError(f"Word returned an error: {exc}", hresult=hresult)

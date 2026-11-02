@@ -79,6 +79,16 @@ def resolve_heading(
         start = int(session.guard(lambda: handle.Start))
         for position, heading in enumerate(index.headings):
             if heading.start <= start <= heading.end:
+                if _in_table(session, heading.start):
+                    # A token can point at a heading-styled paragraph inside a
+                    # table cell. That is not a body heading and has no section
+                    # body, so it must not resolve as one.
+                    raise TargetNotFound(
+                        "That token points at a heading inside a table cell, "
+                        "which has no section body.",
+                        token=token,
+                        paragraph=index.paragraph_index(heading.start) + 1,
+                    )
                 return position
         raise TargetNotFound("That token does not point at a heading.", token=token)
 

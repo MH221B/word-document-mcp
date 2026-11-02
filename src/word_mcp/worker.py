@@ -61,12 +61,16 @@ class ComWorker:
                         job.done.set()
                         continue
                     job.state = "running"
+                value = None
+                error: BaseException | None = None
                 try:
-                    job.value = job.fn()
+                    value = job.fn()
                 except BaseException as exc:  # handed to the waiting thread
-                    job.error = exc
+                    error = exc
                 finally:
                     with job.lock:
+                        job.value = value
+                        job.error = error
                         job.state = "done"
                     job.done.set()
         finally:
@@ -82,24 +86,44 @@ class ComWorker:
         """
         job = _Job(fn)
         self._queue.put(job)
-        if not job.done.wait(timeout):
-            with job.lock:
-                if job.state == "queued":
-                    job.state = "cancelled"
-                    raise WordBusy(
-                        "Word did not start this operation before the deadline; "
-                        "it did not run.",
-                        outcome="not_started",
-                    )
+        finished = job.done.wait(timeout)
+        with job.lock:
+            state = job.state
+            if not finished and state == "queued":
+                # The worker has not taken this job yet, so it never runs. The
+                # state check and the cancel happen under the same lock the
+                # worker takes before starting.
+                job.state = "cancelled"
+                raise WordBusy(
+                    "Word did not start this operation before the deadline; "
+                    "it did not run.",
+                    outcome="not_started",
+                )
+            # `done` covers the race where the job finished between the wait
+            # timing out and this lock: the result is complete, so report it
+            # rather than an uncertainty.
+            resolved = finished or state == "done"
+            error, value = (job.error, job.value) if resolved else (None, None)
+        if not resolved:
             raise WordBusy(
                 "Word did not finish before the deadline. The operation may "
                 "still complete, so reread the document before writing again.",
                 outcome="unknown",
             )
-        if job.error is not None:
-            raise job.error
-        return job.value
+        if error is not None:
+            raise error
+        return value
 
     def shutdown(self) -> None:
+        """Ask the thread to leave and wait a bounded time for it.
+
+        Idempotent: a second call only queues another unused stop marker. A
+        thread still busy after the deadline is left alone rather than killed,
+        since only the thread itself can safely uninitialize its COM apartment.
+        Called from the worker itself, it only queues the stop and returns; a
+        thread cannot join itself.
+        """
         self._queue.put(_STOP)
+        if threading.get_ident() == self._thread.ident:
+            return
         self._thread.join(timeout=5.0)

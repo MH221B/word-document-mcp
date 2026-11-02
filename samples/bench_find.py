@@ -1,14 +1,11 @@
-"""Interleaved A/B benchmark for find_text's dense-result text path.
+"""Interleaved benchmark for find_text's search and match description.
 
     uv run python samples/bench_find.py --fixture samples/plain.docx --trials 9
 
-The benchmark toggles `inspect.DENSE_TEXT_CACHE` between runs, alternating the
-order every trial, so both variants see the same document and machine state.
-
-The cache keys on the structure index, so a cold search never uses it. The run
-therefore warms the index once before the trials (that is the configuration a
-session is in after `document_outline`); `--cold` drops it before every run to
-measure the path where the cache cannot help.
+Each workload is warmed and then timed repeatedly. Word's own search supplies an
+independent oracle, and every run's match texts are checked against it. The
+dense-result text cache that this harness once compared was measured and removed;
+there is no second variant left to toggle.
 
 `--fixture` may be any open document. It is pinned by name, so a disposable
 copy in a temp directory works and never touches a user document.
@@ -53,10 +50,11 @@ def oracle(session, text, limit):
     return positions, texts
 
 
-def one_run(session, workload, cache, cold=False):
+def one_run(session, workload, cold=False):
     if cold:
         session.invalidate_index()
-    inspect.DENSE_TEXT_CACHE = cache
+    else:
+        session.call_operation(lambda: session.index())
     started = time.perf_counter()
     matches = session.call_operation(
         lambda: inspect.find_all(
@@ -76,7 +74,7 @@ def main() -> int:
     parser.add_argument("--out", default="")
     parser.add_argument(
         "--cold", action="store_true",
-        help="drop the structure index before every run, so the cache cannot help",
+        help="drop the structure index before every run",
     )
     args = parser.parse_args()
 
@@ -96,54 +94,32 @@ def main() -> int:
         "index_warm": not args.cold,
         "workloads": {},
     }
-    if not args.cold:
-        # One warm index for the session, the state a caller reaches after
-        # document_outline. The cache is keyed on that index.
-        session.call_operation(lambda: session.index())
 
     for name, workload in WORKLOADS.items():
-        before, after = [], []
+        times = []
         expected_positions, expected_texts = oracle(session, workload["text"], workload["limit"])
         for _ in range(2):  # warmups
-            one_run(session, workload, False, args.cold)
-            one_run(session, workload, True, args.cold)
-        for index in range(args.trials):
-            order = (False, True) if index % 2 == 0 else (True, False)
-            for cache in order:
-                elapsed, texts, payload_bytes = one_run(session, workload, cache, args.cold)
-                (after if cache else before).append(elapsed * 1000)
-            assert texts == expected_texts, "the two paths disagree on the matches"
+            one_run(session, workload, args.cold)
+        for _ in range(args.trials):
+            elapsed, texts, payload_bytes = one_run(session, workload, args.cold)
+            times.append(elapsed * 1000)
+            assert texts == expected_texts, "find_all and Word's own search disagree"
         report["workloads"][name] = {
             "text": workload["text"],
             "matches": len(expected_texts),
             "oracle_positions": expected_positions,
             "oracle_match": expected_texts == texts,
             "response_bytes": payload_bytes,
-            "before_ms": before,
-            "after_ms": after,
-            "before_median": statistics.median(before),
-            "after_median": statistics.median(after),
-            "before_spread_ms": max(before) - min(before),
-            "after_spread_ms": max(after) - min(after),
-            "ratio": statistics.median(after) / statistics.median(before),
+            "times_ms": times,
+            "median_ms": statistics.median(times),
+            "spread_ms": max(times) - min(times),
         }
 
-    dense = report["workloads"]["dense_near"]["ratio"]
-    regressions = [
-        v["ratio"] for k, v in report["workloads"].items() if k in ("far_single", "zero")
-    ]
-    report["gate"] = {
-        "dense_improved": dense <= 0.90,
-        "sparse_within_10_percent": all(ratio <= 1.10 for ratio in regressions),
-    }
-    report["gate"]["accepted"] = (
-        report["gate"]["dense_improved"] and report["gate"]["sparse_within_10_percent"]
-    )
     text = json.dumps(report, indent=2)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
     print(text)
-    return 0 if report["gate"]["accepted"] else 1
+    return 0
 
 
 if __name__ == "__main__":

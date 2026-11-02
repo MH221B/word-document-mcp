@@ -49,12 +49,14 @@ def manage_style(
     if action == "create":
         if not name:
             raise InvalidArgument("action='create' needs a name.")
+        _check_style_formatting(formatting or {})
         style_type = WD_STYLE_CHARACTER if (formatting or {}).get("character_style") else WD_STYLE_PARAGRAPH
         style = session.guard(lambda: doc.Styles.Add(name, style_type))
         _apply_style_formatting(session, style, formatting or {})
         return {"created": name, "type": "character" if style_type == WD_STYLE_CHARACTER else "paragraph"}
 
     if action == "update":
+        _check_style_formatting(formatting or {})
         style = session.guard(lambda: doc.Styles(name))
         _apply_style_formatting(session, style, formatting or {})
         if based_on:
@@ -84,15 +86,36 @@ def manage_style(
     )
 
 
+STYLE_FORMATTING_EXTRA = ("character_style",)
+
+
+def _check_style_formatting(formatting: dict) -> None:
+    """Validate every style property before a style is created or written.
+
+    `create` used to add the style and then raise `invalid_argument` on an
+    unknown key, leaving a half-formatted style behind while the error claimed
+    nothing had been written.
+    """
+    from word_mcp.inspect import FONT_PROPS, PARA_PROPS
+
+    allowed = set(FONT_PROPS) | set(PARA_PROPS) | set(STYLE_FORMATTING_EXTRA)
+    unknown = sorted(key for key in formatting if key not in allowed)
+    if unknown:
+        raise InvalidArgument(
+            f"Unknown style property(ies) {unknown}.", allowed=sorted(allowed)
+        )
+
+
 def _apply_style_formatting(session, style, formatting: dict) -> None:
     from word_mcp.inspect import FONT_PROPS, PARA_PROPS
 
+    _check_style_formatting(formatting)
     font = set(FONT_PROPS)
     known = font | set(PARA_PROPS)
     for prop, value in formatting.items():
         if prop == "character_style":
             continue
-        if prop not in known:
+        if prop not in known:  # pragma: no cover - _check_style_formatting
             raise InvalidArgument(f"Unknown style property {prop!r}.")
         target = style.Font if prop in font else style.ParagraphFormat
         session.guard(lambda t=target, p=prop, v=value: setattr(t, p, v))

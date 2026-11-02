@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from word_mcp.context import table_matrix
-from word_mcp.errors import InvalidArgument, WordMcpError
+from word_mcp.addressing import split_container
+from word_mcp.captions import insert_caption
+from word_mcp.context import table_grid, visual_cell
+from word_mcp.errors import InvalidArgument, LinkedStoryRefused, WordMcpError
 from word_mcp.history import ChangeStack
-from word_mcp.operations import check_expect, insert_caption, inspect_removal, pick
+from word_mcp.operations import check_expect, inspect_removal, paragraph_end, pick
 from word_mcp.sections import resolve_heading, section_bounds
 
 # Word object-model constants used by the table actions. Values are from the
@@ -31,14 +33,15 @@ def read_tables(session, table_index: int | None = None) -> dict:
     tables = []
     for number in wanted:
         table = pick(session, doc.Tables, number, "table", "tables")
-        rows, columns, merged_positions = _merge_layout(session, table)
-        tables.append({
-            "table": number,
-            "rows": rows,
-            "columns": columns,
-            "cells": table_matrix(session, table),
-            "merged_positions": merged_positions,
-        })
+        layout = table_grid(session, table)
+        entry = {"table": number}
+        entry.update(layout.describe())
+        entry["note"] = (
+            "cells is the visual grid; merged_positions are the columns a merge "
+            "covers; word_unaddressable lists visual columns whose coordinate "
+            "Table.Cell does not accept because an earlier merge shifted it."
+        )
+        tables.append(entry)
     return {"tables": tables, "count": count}
 
 
@@ -49,25 +52,35 @@ def set_cell(
     column: int,
     text: str,
     expect: str | None = None,
+    confirm: bool = False,
 ) -> dict:
-    """Write one cell, refusing a stale `expect` or a merged-away position."""
+    """Write one cell by visual grid position, refusing a stale or merged cell.
+
+    Replacing a cell's `Range.Text` deletes everything the cell holds, including
+    a picture, comment, field or nested table. `inspect_removal` refuses that
+    without `confirm`; the containing table is not counted, because overwriting
+    a cell does not delete it.
+    """
     doc = session.doc()
     session.require_writable()
     table = find_table(session, table_index, doc)
-    _check_row(session, table, row)
-    _check_column(session, table, column)
-    cell = _cell_or_merged(session, table, row, column)
+    layout = table_grid(session, table)
+    cell = _cell_at(session, table, layout, row, column)
     check_expect(session, cell.Range, expect)
-    merged_positions = _merge_layout(session, table)[2]
+    removed = inspect_removal(session, cell.Range, confirm, tables_owner=cell)
     previous = str(session.guard(lambda: cell.Range.Text)).rstrip("\r\x07")
     session.guard(lambda: setattr(cell.Range, "Text", text))
+    actual = str(session.guard(lambda: cell.Range.Text)).rstrip("\r\x07")
     return {
         "table": table_index,
         "cell": [row, column],
         "text": text,
+        "actual": actual,
+        "written": actual == text,
         "previous": previous,
-        "merged": bool(merged_positions),
-        "merged_positions": merged_positions,
+        "removed": removed,
+        "merged": bool(layout.merged_positions),
+        "merged_positions": layout.merged_positions,
     }
 
 
@@ -125,6 +138,7 @@ def edit_table(
             session, resolve, spec, rows, columns, values,
             header=header, style=style, autofit=autofit, placement=placement,
             heading=heading or None, heading_path=heading_path or None,
+            expect=expect,
         )
 
     table = find_table(session, table_index, doc)
@@ -186,7 +200,7 @@ def edit_table(
         except WordMcpError as exc:
             raise InvalidArgument(
                 "The row range contains a merged cell or a protected range.",
-                rows=[first, last], cause=exc.to_dict(),
+                rows=[first, last], cause=exc.to_dict(), partial=True,
             ) from exc
         return {
             "table": table_index,
@@ -210,7 +224,7 @@ def edit_table(
         except WordMcpError as exc:
             raise InvalidArgument(
                 "The column range contains a merged cell or a protected range.",
-                columns=[first, last], cause=exc.to_dict(),
+                columns=[first, last], cause=exc.to_dict(), partial=True,
             ) from exc
         return {
             "table": table_index,
@@ -220,15 +234,14 @@ def edit_table(
         }
 
     if action == "merge_cells":
-        _check_row(session, table, row)
-        _check_column(session, table, column)
-        if column + 1 > int(session.guard(lambda: table.Columns.Count)):
+        layout = table_grid(session, table)
+        first_cell = _cell_at(session, table, layout, row, column)
+        if column + 1 > layout.columns:
             raise InvalidArgument(
                 "action='merge_cells' needs a cell to the right of the anchor.",
                 column=column,
             )
-        first_cell = _cell_or_merged(session, table, row, column)
-        second_cell = _cell_or_merged(session, table, row, column + 1)
+        second_cell = _cell_at(session, table, layout, row, column + 1)
         affected = session.guard(
             lambda: doc.Range(first_cell.Range.Start, second_cell.Range.End)
         )
@@ -242,46 +255,46 @@ def edit_table(
         }
 
     if action == "split_cell":
-        _check_row(session, table, row)
-        _check_column(session, table, column)
+        layout = table_grid(session, table)
         if rows < 1 or columns < 1:
             raise InvalidArgument(
                 "action='split_cell' needs rows and columns >= 1.",
                 rows=rows, columns=columns,
             )
-        cell = _cell_or_merged(session, table, row, column)
+        cell = _cell_at(session, table, layout, row, column)
         session.guard(lambda: cell.Split(rows, columns))
         return {"table": table_index, "split": [row, column]}
 
     if action == "format_cell":
-        _check_row(session, table, row)
-        _check_column(session, table, column)
-        cell = _cell_or_merged(session, table, row, column)
+        layout = table_grid(session, table)
+        cell = _cell_at(session, table, layout, row, column)
         _apply_cell_formatting(session, cell, formatting or {})
-        merged_positions = _merge_layout(session, table)[2]
         return {
             "table": table_index,
             "cell": [row, column],
             "applied": formatting or {},
-            "merged": bool(merged_positions),
-            "merged_positions": merged_positions,
+            "merged": bool(layout.merged_positions),
+            "merged_positions": layout.merged_positions,
         }
 
     if action == "fill":
-        _check_row(session, table, row)
-        _check_column(session, table, column)
-        cell = _cell_or_merged(session, table, row, column)
+        layout = table_grid(session, table)
+        cell = _cell_at(session, table, layout, row, column)
         check_expect(session, cell.Range, expect)
-        merged_positions = _merge_layout(session, table)[2]
+        removed = inspect_removal(session, cell.Range, confirm, tables_owner=cell)
         previous = str(session.guard(lambda: cell.Range.Text)).rstrip("\r\x07")
         session.guard(lambda: setattr(cell.Range, "Text", value))
+        actual = str(session.guard(lambda: cell.Range.Text)).rstrip("\r\x07")
         return {
             "table": table_index,
             "filled": [row, column],
             "text": value,
+            "actual": actual,
+            "written": actual == value,
             "previous": previous,
-            "merged": bool(merged_positions),
-            "merged_positions": merged_positions,
+            "removed": removed,
+            "merged": bool(layout.merged_positions),
+            "merged_positions": layout.merged_positions,
         }
 
     if action == "sort":
@@ -339,16 +352,14 @@ def edit_table(
     if action == "shading":
         if not shading:
             raise InvalidArgument("action='shading' needs shading as #RRGGBB.")
-        first, last = _span(int(session.guard(lambda: table.Rows.Count)), row, row_end, "row")
-        cfirst, clast = _span(
-            int(session.guard(lambda: table.Columns.Count)), column, column_end, "column"
-        )
+        layout = table_grid(session, table)
+        first, last = _span(layout.rows, row, row_end, "row")
+        cfirst, clast = _span(layout.columns, column, column_end, "column")
         colour = _word_color(shading)
-        _refuse_merged(session, table, action)
         # Resolve every cell before writing so a merged-away position cannot
         # leave the span half-shaded.
         cells = [
-            _cell_or_merged(session, table, r, c)
+            _cell_at(session, table, layout, r, c)
             for r in range(first, last + 1)
             for c in range(cfirst, clast + 1)
         ]
@@ -471,6 +482,7 @@ def _insert_table(
     placement: str = "after",
     heading: str | None = None,
     heading_path: str | None = None,
+    expect: str | None = None,
 ) -> dict:
     doc = session.doc()
     if rows < 1 or columns < 1:
@@ -484,33 +496,72 @@ def _insert_table(
         raise InvalidArgument(
             f"Unknown autofit {autofit!r}.", allowed=sorted(autofit_modes)
         )
-    # Validate every option before Tables.Add: a rejected style must not leave
-    # a half-configured table behind.
+    # Validate every option before Tables.Add: a rejected style or a value
+    # matrix that does not fit must not leave a half-configured table behind,
+    # and extra values must never be dropped silently.
     if style:
         _validate_table_style(session, doc, style)
+    if values:
+        if not isinstance(values, list):
+            raise InvalidArgument("values must be a list of rows.")
+        if len(values) > rows:
+            raise InvalidArgument(
+                f"values has {len(values)} rows but the table has {rows}; "
+                "increase rows or remove the extra rows.",
+                values_rows=len(values), rows=rows,
+            )
+        for number, row_values in enumerate(values, start=1):
+            if not isinstance(row_values, list):
+                raise InvalidArgument(
+                    f"values row {number} must be a list of cell values."
+                )
+            if len(row_values) > columns:
+                raise InvalidArgument(
+                    f"values row {number} has {len(row_values)} cells but the "
+                    f"table has {columns} columns; increase columns or remove "
+                    "the extra cells.",
+                    row=number, values_columns=len(row_values), columns=columns,
+                )
     at = None
     if placement == "section_end":
+        if expect is not None:
+            raise InvalidArgument(
+                "expect checks a target's text; placement='section_end' has no "
+                "target to check.",
+                placement=placement,
+            )
         position = resolve_heading(session, text=heading, heading_path=heading_path)
         bounds = section_bounds(session, position)
         point = session.guard(lambda: doc.Range(bounds.body_end, bounds.body_end))
     else:
         match = resolve(session, spec)
-        point = match.handle
-        at = match.describe()
-        if bool(session.guard(lambda: point.Information(WD_WITH_IN_TABLE))):
+        # A header, footer, note or text box has its own offset space. The
+        # point below is paragraph-relative, so Tables.Add would land at those
+        # offsets in the body, and the new table's index would not address it.
+        if split_container(match.container)[0] != "body":
+            raise InvalidArgument(
+                "action='insert' writes only in the main body story; the target "
+                "is in another story (a header, footer, note or text box).",
+                container=match.container,
+            )
+        # The target's text is a precondition, not a range to replace:
+        # Tables.Add replaces whatever the range it is given covers, so the
+        # resolved match is collapsed to the end of its paragraph first.
+        check_expect(session, match.handle, expect)
+        if bool(session.guard(lambda: match.handle.Information(WD_WITH_IN_TABLE))):
             raise InvalidArgument(
                 "The insertion point is inside a table; Tables.Add would nest a table.",
                 placement=placement,
             )
+        point = paragraph_end(session, match.handle)
+        at = match.describe()
     table = session.guard(lambda: doc.Tables.Add(point, rows, columns))
     if values:
         for r, row_values in enumerate(values, start=1):
             for c, value in enumerate(row_values, start=1):
-                if r > rows or c > columns:
-                    break
                 session.guard(
                     lambda rr=r, cc=c, v=value: setattr(
-                        _cell_or_merged(session, table, rr, cc).Range, "Text", str(v)
+                        session.guard(lambda: table.Cell(rr, cc)).Range, "Text", str(v)
                     )
                 )
     if style:
@@ -525,11 +576,14 @@ def _insert_table(
         bool(session.guard(lambda: table.Rows(1).HeadingFormat)) if header else False
     )
     table_index = _table_index_of(session, doc, table)
+    actual_rows = int(session.guard(lambda: table.Rows.Count))
+    actual_columns = int(session.guard(lambda: table.Columns.Count))
     out = {
         "inserted_table": True,
         "table_index": table_index,
-        "rows": rows,
-        "columns": columns,
+        "rows": actual_rows,
+        "columns": actual_columns,
+        "values_written": sum(len(row) for row in (values or [])),
         "header_row_repeat": header_repeat,
         "style": style or None,
         "autofit": autofit or None,
@@ -610,41 +664,20 @@ def _word_color(value: str) -> int:
     return red | (green << 8) | (blue << 16)
 
 
-def _cell_or_merged(session, table, row: int, column: int):
-    """A cell, or a typed refusal when it belongs to a merged cell."""
+def _cell_at(session, table, layout, row: int, column: int):
+    """The Word cell for one visual grid position, or a typed refusal.
+
+    Merged continuations and positions Word's compressed addressing refuses are
+    reported as such instead of being written to a neighbouring cell.
+    """
+    address = visual_cell(layout, row, column)
     try:
-        return session.guard(lambda: table.Cell(row, column))
+        return session.guard(lambda: table.Cell(*address))
     except WordMcpError as exc:
         raise InvalidArgument(
-            f"Cell {row},{column} is part of a merged cell or is not addressable.",
-            row=row, column=column, cause=exc.to_dict(),
+            f"Cell {row},{column} could not be addressed in Word.",
+            row=row, column=column, word_address=list(address), cause=exc.to_dict(),
         ) from exc
-
-
-def _merge_layout(session, table) -> tuple[int, int, list[dict]]:
-    """Logical dimensions plus the grid positions Word will not address.
-
-    `Table.Cell(r, c)` raises on grid positions a merge covers, and Word also
-    refuses `Rows(i)` on a vertically merged table. The occupied positions come
-    from the cell collection; every missing position is reported as a row and
-    column. Word's own indexes compress after a merge, so this is the only
-    reliable map: the cell collection is the contract, not a guessed span.
-    """
-    rows = int(session.guard(lambda: table.Rows.Count))
-    columns = int(session.guard(lambda: table.Columns.Count))
-    occupied: set[tuple[int, int]] = set()
-    for cell in session.guard(lambda: list(table.Range.Cells)):
-        occupied.add((
-            int(session.guard(lambda c=cell: c.RowIndex)),
-            int(session.guard(lambda c=cell: c.ColumnIndex)),
-        ))
-    missing = [
-        {"row": row, "column": column}
-        for row in range(1, rows + 1)
-        for column in range(1, columns + 1)
-        if (row, column) not in occupied
-    ]
-    return rows, columns, missing
 
 
 def _refuse_merged(session, table, action: str) -> None:
@@ -656,13 +689,19 @@ def _refuse_merged(session, table, action: str) -> None:
     the positions Word does not expose. A whole-table action, a cell write at an
     addressable cell, or deleting the table remains available.
     """
-    _, _, missing = _merge_layout(session, table)
-    if missing:
+    layout = table_grid(session, table)
+    merged = (
+        bool(layout.merged_positions)
+        or bool(layout.word_unaddressable)
+        or len(layout.addresses) < layout.rows * layout.columns
+    )
+    if merged:
         raise InvalidArgument(
             f"action={action!r} is not supported on a table with merged cells; "
             "Word does not expose every grid position.",
             action=action,
-            merged_positions=missing,
+            merged_positions=layout.merged_positions,
+            word_unaddressable=layout.word_unaddressable,
         )
 
 
@@ -676,7 +715,38 @@ def _check_column(session, table, column: int) -> None:
         raise InvalidArgument(f"Column {column} is out of range.")
 
 
+CELL_FORMATTING_PROPERTIES = ("background", "width", "font")
+
+
+def _check_cell_formatting(formatting: dict) -> None:
+    """Validate every cell property before the first assignment.
+
+    The apply loop used to raise `invalid_argument` on an unknown key after the
+    earlier keys had already been written, and `mutate` reads that code as a
+    pre-write refusal.
+    """
+    from word_mcp.inspect import FONT_PROPS
+
+    unknown = sorted(key for key in formatting if key not in CELL_FORMATTING_PROPERTIES)
+    if unknown:
+        raise InvalidArgument(
+            f"Unknown cell property(ies) {unknown}.",
+            allowed=list(CELL_FORMATTING_PROPERTIES),
+        )
+    font = formatting.get("font")
+    if font is None:
+        return
+    if not isinstance(font, dict):
+        raise InvalidArgument("cell formatting 'font' must be a dict of font properties.")
+    unknown_font = sorted(key for key in font if key not in set(FONT_PROPS))
+    if unknown_font:
+        raise InvalidArgument(
+            f"Unknown font property(ies) {unknown_font}.", allowed=list(FONT_PROPS)
+        )
+
+
 def _apply_cell_formatting(session, cell, formatting: dict) -> None:
+    _check_cell_formatting(formatting)
     for prop, value in formatting.items():
         if prop == "background":
             session.guard(lambda v=value: setattr(cell.Shading, "BackgroundPatternColor", v))
@@ -685,7 +755,7 @@ def _apply_cell_formatting(session, cell, formatting: dict) -> None:
         elif prop == "font":
             for f_prop, f_value in dict(value).items():
                 session.guard(lambda p=f_prop, v=f_value: setattr(cell.Range.Font, p, v))
-        else:
+        else:  # pragma: no cover - _check_cell_formatting refuses this first
             raise InvalidArgument(f"Unknown cell property {prop!r}.")
 
 
@@ -733,6 +803,8 @@ def edit_page_layout(
     text: str = "",
     different_first_page: bool | None = None,
     odd_and_even: bool | None = None,
+    confirm: bool = False,
+    expect: str | None = None,
 ) -> dict:
     doc = session.doc()
     session.require_writable()
@@ -743,16 +815,25 @@ def edit_page_layout(
 
     if action == "page_setup":
         setup = session.guard(lambda: target_section.PageSetup)
+        # Validate the whole request before the first assignment: otherwise a
+        # later unknown key leaves earlier properties written while the error
+        # code (`invalid_argument`) tells the caller nothing was written.
+        if orientation and orientation not in ("portrait", "landscape"):
+            raise InvalidArgument(
+                f"Unknown orientation {orientation!r}.", allowed=["portrait", "landscape"]
+            )
+        unknown = sorted(
+            key for key in (points or {}) if key not in LAYOUT_POINT_PROPERTIES
+        )
+        if unknown:
+            raise InvalidArgument(
+                f"Unknown page setup property(ies) {unknown}.",
+                allowed=sorted(LAYOUT_POINT_PROPERTIES),
+            )
         if orientation:
-            if orientation not in ("portrait", "landscape"):
-                raise InvalidArgument(
-                    f"Unknown orientation {orientation!r}.", allowed=["portrait", "landscape"]
-                )
             value = WD_ORIENT_LANDSCAPE if orientation == "landscape" else WD_ORIENT_PORTRAIT
             session.guard(lambda: setattr(setup, "Orientation", value))
         for key, value in (points or {}).items():
-            if key not in LAYOUT_POINT_PROPERTIES:
-                raise InvalidArgument(f"Unknown page setup property {key!r}.", allowed=sorted(LAYOUT_POINT_PROPERTIES))
             session.guard(lambda k=key, v=value: setattr(setup, LAYOUT_POINT_PROPERTIES[k], v))
         if columns > 1:
             session.guard(lambda: setup.TextColumns.SetCount(columns))
@@ -784,8 +865,42 @@ def edit_page_layout(
             if side == "header"
             else session.guard(lambda: target_section.Footers(index))
         )
-        session.guard(lambda: setattr(collection.Range, "Text", text))
-        return {"side": side, "which": which, "text": text}
+        # A linked story is not this section's own header or footer: Word
+        # returns the same story object for every section in the link chain, so
+        # writing through section N changes the earlier section's text and
+        # deletes its content. Neither confirm nor expect can make that local,
+        # so the write is refused before the story is read or touched. Reading
+        # through document_context still reports the link and the shared text.
+        linked = bool(session.guard(lambda: collection.LinkToPrevious))
+        if linked:
+            raise LinkedStoryRefused(
+                f"Section {section}'s {side} is linked to the previous section, "
+                "so writing it would change that earlier section too. Edit the "
+                "section that owns the story, or unlink it in Word first.",
+                section=section,
+                previous_section=section - 1,
+                side=side,
+                which=which,
+                linked_to_previous=True,
+                unchanged=True,
+            )
+        # Replacing the story's text deletes a picture, field, table or
+        # comment it holds, which a text revert cannot restore. The guard
+        # derives the comment skip from the range's StoryType: header and
+        # footer stories cannot hold comments on this build, and asking for
+        # `Range.Comments` there fails the whole edit.
+        story = session.guard(lambda: collection.Range)
+        check_expect(session, story, expect)
+        removed = inspect_removal(session, story, confirm)
+        session.guard(lambda: setattr(story, "Text", text))
+        return {
+            "section": section,
+            "side": side,
+            "which": which,
+            "linked_to_previous": False,
+            "text": text,
+            "removed": removed,
+        }
 
     if action == "flags":
         setup = session.guard(lambda: target_section.PageSetup)
