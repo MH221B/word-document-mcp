@@ -28,15 +28,17 @@ Read first when you need candidates or formatting. For a single, immediately
 applied edit, targeting by text directly is fine: the first text-targeted edit is
 the probe, and if you get `ambiguous_target`, call `find_text` and narrow with
 `heading_path`, `occurrence`, or a candidate token. Target-bearing reads can return
-tokens, and the server holds the resolved Word range behind each, so an edit
-lands where you read even if the document shifted in between. Every text edit
-returns an `at` token for the result, so edits chain without a verification read.
+tokens, and the server holds the resolved Word range behind each. A token can
+survive shifts elsewhere, but the server rejects it if the anchored text changes
+or the range disappears. A text edit reports an `at` token when it can read the
+result's context, so edits can chain without a verification read.
 Locations are never guessed: call `find_text` first when in doubt. `find_text`
 takes `limit` from 1 to 50, and the schema states those bounds; `whole_word`
 asks Word for whole-word matches. For a bulk change, `replace_all` counts every
 match with `matched`, reports the observed fall as `replaced`, and proves a clean
 finish with `residual_matches: 0` and `verified: true`; it refuses more than
-`limit` matches and protected content, and its counting passes do not mint
+`limit` matches and checks each match for content loss. Some content requires
+confirmation, while section breaks are refused. Its counting passes do not mint
 tokens.
 
 Use `apply_edits` for several changes in one call.
@@ -139,9 +141,9 @@ The footer then reads "Page 1", with the number still a live field.
 lists tracked changes and tracking status. `document_layout` reads each section.
 `edit_annotations` adds, replies to, edits, resolves, and deletes
 comments, and toggles track changes. Replies and resolution depend on the Word
-build and can return `unsupported_on_this_build`. Agent edits are not tracked unless you call
-`track_changes` with `mode="on"` first, so do that before a review pass when the
-user wants to accept or reject your work.
+build and can return `unsupported_on_this_build`. Word tracks edits when the
+document's track-changes setting is on. Check `document_revisions`, and call
+`edit_annotations("track_changes", mode="on")` before a review pass if needed.
 
 **Document lifecycle.** `create_document`, `open_document`, `activate_document`,
 `close_document`, `save_document_as` and `export_pdf` are explicit operations.
@@ -211,8 +213,8 @@ returns its own; the other mutations are not recorded and cannot be reverted.
 - Reads use a structure index when one is already warm. A plain `find_text` never
   builds it: on a cold document a match carries `paragraph_index` and
   `heading_path: null`. Call `document_outline` when you need paths, or pass
-  `heading_path` to a search, which builds the index. A normal edit made through a
-  tool keeps a warm index; a multi-change `apply_edits` drops it, and the next
+  `heading_path` to a search, which builds the index. Some edits keep a warm
+  index; others, including a multi-change `apply_edits`, drop it, and the next
   `document_outline` rebuilds it, not the next search. The inventory carries a
   cheap revision signature (body length plus comment, bookmark, revision, and
   content-control counts, track-changes and protection state), so

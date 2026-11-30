@@ -1,8 +1,9 @@
 # word-mcp reference
 
-Every tool returns JSON. Success is the operation's own payload. Failure is
+The tool handlers return JSON. Success is the operation's own payload. Failure is
 `{"error": {"code": ..., "message": ..., ...}}`, where the extra keys carry the
-useful detail, such as `candidates` on `ambiguous_target`.
+useful detail, such as `candidates` on `ambiguous_target`. MCP argument validation
+can reject a call before the handler runs, producing a framework error instead.
 
 ## Targeting
 
@@ -10,7 +11,7 @@ A `target` argument is an object with any of these keys:
 
 | Key | Meaning |
 |---|---|
-| `token` | An anchor from an earlier read. Most precise, and immune to text shifting. |
+| `token` | An anchor from an earlier read. It can survive shifts elsewhere, but becomes stale if its text changes or its range disappears. |
 | `text` | A literal or wildcard pattern. |
 | `style` | Restrict matches to a paragraph style. |
 | `heading_path` | Restrict matches to one heading, using the `"Overview > Risks"` form. |
@@ -43,9 +44,8 @@ containers are accepted by the spec but not implemented in search, which reports
 `invalid_argument`.
 
 There is no paragraph-index addressing. Use the tokens from `document_outline`
-or `find_text`. A heading's token stays valid across calls until the document
-changes, because `document_outline` reuses the same tokens while the structure is
-unchanged.
+or `find_text`. `document_outline` reuses heading tokens while the structure is
+unchanged. A token may also survive unrelated changes.
 
 A heading's token covers the heading's text and stops before its paragraph mark.
 Deleting through it empties the heading and leaves the paragraph where it is,
@@ -138,7 +138,7 @@ in the document falls back to the body style. `copy_from_template` requires
 `template_styles_known`. Same-name styles are replaced in place, never
 duplicated; names are matched case-insensitively.
 
-`manage_list` (`target`, `action`, `list_format`, `level`, `start_at`)
+`manage_list` (`target`, `action`, `list_format`, `level`, `start_at`, `confirm`)
 Actions: `apply`, `continue`, `restart`, `set_level`.
 
 `edit_table` (`action`, `target`, `table_index`, `row`, `column`, `rows`, `columns`, `values`, `formatting`, `label`, `title`, `position`, `confirm`, `row_end`, `column_end`, `value`, `shading`, `sort_order`, `width`, `alignment`, `bold`, `autofit`, `borders`, `header`, `style`, `placement`, `heading`, `heading_path`, `expect`)
@@ -160,7 +160,7 @@ holds, so `fill` and `set_cell` refuse that with `content_loss_refused` until
 `confirm=true` and report what was removed. The table that contains the cell is
 not counted; a cell write does not delete it.
 `delete_table`, `delete_row`, `delete_column`, `delete_rows`, `delete_columns`,
-and `merge_cells` call the Task 2 removal guard, so content Word cannot restore
+and `merge_cells` call the removal guard, so content Word cannot restore
 needs `confirm=true`; a row or column range includes the containing table, so the
 guard reports `tables: 1`. A shape or comment in the affected range is reported
 the same way.
@@ -388,22 +388,25 @@ in the footer rather than the body.
 **Table of contents and table of figures.** `edit_fields("toc", target={...})` at the
 insertion point, with `toc_options` keys `upper_heading_level` and
 `lower_heading_level`. Collect captions with `edit_fields("table_of_figures",
-toc_options={"label": "Figure"})`. Refresh both with `edit_fields("update_all")`.
+target={...}, toc_options={"label": "Figure"})`. Refresh both with
+`edit_fields("update_all")`.
 
-**Cross-reference.** Captions are SEQ fields. No tool inserts a reference (REF)
-field — `edit_fields` insert supports only `page`, `date`, and `sequence` — so
-`get_ooxml` an existing reference and re-insert its markup with `insert_ooxml`.
-Caption numbering that follows the document scheme renumbers itself.
+**Cross-reference.** Captions are SEQ fields. `edit_fields` supports only `page`,
+`date`, and `sequence` inserts, not REF fields. You can inspect an existing
+reference with `get_ooxml` and try its markup with `insert_ooxml`, but the Word
+build described above refuses WordprocessingML fragments. Caption numbering that
+follows the document scheme renumbers itself.
 
-**Numbering a list.** `manage_list("apply", list_format="number")` then
-`manage_list("restart", start_at=3, level=1)`. The returned `restarted_at` is the
+**Numbering a list.** Select a target, then call
+`manage_list(target={...}, action="apply", list_format="number")` and
+`manage_list(target={...}, action="restart", start_at=3, level=1)`. The returned `restarted_at` is the
 value Word actually used, which is worth checking rather than assuming. `restart`
 sets `StartAt` on the shared number gallery template, which lasts for the session.
 
 **Formatting audit.** `inspect_document` for the style inventory, then
 `get_formatting` per paragraph and read `deviations_from_style`. Clear the drift
-with `format_text(action="clear")`, or re-apply the style with
-`manage_style("apply", name=...)`.
+with `format_text(target={...}, action="clear")`, or re-apply the style with
+`manage_style("apply", target={...}, name=...)`.
 
 **Insert text that matches the template.** Find the paragraph you are extending,
 then `edit_text(..., action="insert", position="end", format_mode="style_only")`. The

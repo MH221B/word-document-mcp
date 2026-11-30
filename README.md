@@ -25,9 +25,8 @@ or explicitly create or open one.
 OpenCode reads `mcp` entries from its config. The global config is at
 `~/.config/opencode/opencode.jsonc`. A project can also carry one.
 
-Replace the placeholder with the path to this checkout, in the form your machine
-uses (`D:/word-document-mcp`, `/home/you/word-document-mcp`). Forward slashes work
-everywhere.
+Replace the placeholder with the path to this checkout, for example
+`D:/word-document-mcp`. The server requires Windows and desktop Word.
 
     {
       "mcp": {
@@ -41,8 +40,7 @@ everywhere.
 
 `uv run` creates the environment when it is missing, and resolves dependencies at
 launch. To skip that work on every start, point at the environment interpreter
-directly. Use `<path to this checkout>/.venv/Scripts/python.exe` on Windows, and
-`<path to this checkout>/.venv/bin/python` on macOS and Linux.
+directly. On Windows, use `<path to this checkout>/.venv/Scripts/python.exe`.
 
     "command": ["<path to this checkout>/.venv/Scripts/python.exe", "-m", "word_mcp"]
 
@@ -113,7 +111,7 @@ Local benchmark evidence, when available in this checkout, is in the ignored
 establish an accepted dense-search optimization.
 
 A `target` names what to act on. A `token` from an earlier read is the most
-precise form, and it stays valid until the document changes. You can also target
+precise form. It can survive changes elsewhere in the document. You can also target
 by `text`, by `style`, by `heading_path`, or by `occurrence`. Ambiguity is never
 guessed. The server returns the candidates instead. A `word_busy` error does not
 make a token stale: retry it once Word is free. `stale_token` means the anchored
@@ -279,9 +277,9 @@ Each item below was checked against the sample document.
   `edit_annotations`, `edit_content_controls`. Revert restores text and formatting.
   It does not restore deleted images, fields, or comments.
 - `find_text` accepts `limit` from 1 to 50 and returns at most that many matches.
-  The tool schema publishes the same bounds, and a value outside them is an
-  `invalid_argument` before any search runs. `whole_word=true` uses Word's own
-  whole-word search.
+  The MCP schema rejects values outside those bounds before the tool runs; a
+  direct handler call returns `invalid_argument`. `whole_word=true` uses Word's
+  own whole-word search.
 - `insert_ooxml` accepts WordprocessingML only. `Range.InsertXML` also accepts
   custom XML (Microsoft documents its argument as "any valid custom XML"), and
   the documented custom-XML example inserts on this build; `insert_ooxml`
@@ -293,9 +291,9 @@ Each item below was checked against the sample document.
   instead of being relabelled. When that refusal changed no text, the change
   baseline stays put so the caller's next read still reports its own unseen
   edit.
-- `resolve_comment` does not work on this Word build. It returns `word_error` with
-  Word's message "This command is not available". Adding, replying to, and deleting
-  comments all work.
+- Comment resolution depends on the Word build. When Word cannot resolve a
+  thread, `edit_annotations("resolve_comment")` returns
+  `unsupported_on_this_build`. Reply support also depends on the build.
 - One document is pinned per session, and only the pinned document is reachable.
   Call `connect_document` to switch.
 - `word_property` is not registered. It was skipped in v1, so no tool reads or
