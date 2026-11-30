@@ -55,7 +55,7 @@ rather than eating the break and merging the next paragraph into the heading.
 
 | Tool | Parameters | Notes |
 |---|---|---|
-| `list_open_documents` | none | Name, path, read-only, protected. Every Word instance on the machine is searched, because a machine runs several `WINWORD` processes and the document you see is not always in the one `GetActiveObject` returns. |
+| `list_open_documents` | none | Name, path, read-only and protected state across Word instances. |
 | `connect_document` | `path_or_name` | Pins one document. Ambiguous names return `document_ambiguous`. |
 | `disconnect_document` | none | Forgets the pin. |
 
@@ -210,7 +210,9 @@ containing table is not counted. A merged-away position raises
 `invalid_argument` rather than guessing a merge origin; writing the merge origin
 changes Word's merged cell once.
 
-`document_layout` reads page setup, flags and header/footer stories for all sections. `document_comments` lists comment threads; `document_revisions` lists tracked revisions and tracking state.
+`document_layout()` reads page setup, flags and header/footer stories for all sections.
+`document_comments(include_resolved=true)` lists comment threads;
+`document_revisions()` lists tracked revisions and tracking state.
 
 `edit_page_layout` (`action`, `target`, `section`, `orientation`, `points`, `columns`, `side`, `which`, `text`, `different_first_page`, `odd_and_even`, `confirm`, `expect`, `prefix`, `suffix`, `alignment`)
 Actions: `page_setup`, `section_break`, `header_footer`, `flags`, `page_numbers`. Section 0 selects all sections except for section breaks. `page_numbers` replaces the chosen story with a PAGE field and optional prefix and suffix; the same linked-story, expect and content-loss guards apply.
@@ -280,32 +282,14 @@ uncertain Word failure.
 Reverts the newest change only. Restores text and formatting, not deleted images, fields, or comments.
 
 `insert_ooxml` (`target`, `ooxml`, `confirm`, `expect`)
-Inserts a WordprocessingML fragment. Flat `w:` markup, not the `pkg:package`
-wrapper the Office.js API uses; a top-level `<w:body>` wrapper is removed before
-Word sees it, and `body_wrapper_removed` says whether that happened. The emitted
-fragment declares every namespace it uses: a bare `<w:p>` is completed with
-`xmlns:w`, and a `<w:body>` wrapper's declarations are carried onto its
-children, because Word's fragment parser inherits nothing. A prefix the tool
-cannot bind is named in an `invalid_argument` (for example `prefix: "v"`) before
-Word is called. The fragment is parsed before anything is written, so truncated
-or non-Wordprocessing markup is `invalid_argument` and leaves the document
-untouched. This tool takes WordprocessingML only: `Range.InsertXML` also accepts
-custom XML (Microsoft documents its argument as "any valid custom XML"), but that
-format is outside this tool's contract and is refused as `invalid_argument`
-before Word is called. `InsertXML` can replace the target, so `expect` refuses a
-target whose text changed, and a fragment that would remove images, comments,
-tables, or fields needs `confirm=true`; a section break is refused outright. The
-result reports `inserted` (the characters of prepared markup Word received),
-`changed`, `before_characters`, `after_characters`, and
-`replaced_characters` read from Word, plus `removal`. The installed Word 16.0
-build refuses WordprocessingML fragments with "XML markup cannot be inserted in
-the specified location" while accepting documented custom XML; that
-format-specific refusal returns `unsupported_on_this_build` and says whether the
-target text changed. A busy, disconnected, or protected Word keeps its own
-`word_busy`, `word_disconnected`, or `protected_document` code instead of being
-relabelled. When the refusal changed nothing, the change baseline is not
-advanced, so the caller's next read still reports its own unseen edit. Prefer
-the typed tools; use this for constructs with no object model.
+Inserts a flat WordprocessingML fragment, not custom XML or a `pkg:package`.
+The tool removes a top-level `w:body` wrapper and supplies needed namespace
+declarations. Invalid markup or an unbound prefix returns `invalid_argument`
+before writing. `expect` guards the target; removal of images, comments, tables,
+or fields requires confirmation, and section breaks are refused. The result
+reports `body_wrapper_removed`, `inserted`, `changed`, before and after character
+counts, `replaced_characters`, and `removal`. Word may refuse the fragment with
+`unsupported_on_this_build`; inspect whether the target changed before retrying.
 
 `insert_markdown` (`target`, `markdown_text`, `placement`, `heading`, `heading_path`, `confirm`)
 Renders CommonMark through markdown-it-py, which needs the `authoring` extra; a
@@ -370,20 +354,12 @@ removed, so a failed write cannot leave the section empty; the payload reports
 
 ## Recipes
 
-**Watermark.** There is no watermark object model, and this Word 16.0 build
-refuses every WordprocessingML fragment `insert_ooxml` sends, so the tool cannot
-author one. Do not target a header with a WordArt fragment: it returns
-`unsupported_on_this_build` and inserts nothing. Create the watermark in Word
-(Design > Watermark) and read the header markup back with `get_ooxml` if you
-need to inspect it.
+**Watermark.** Create it in Word under Design > Watermark. Use `get_ooxml` to
+inspect header markup; `insert_ooxml` support depends on the Word build.
 
-**Page number in a footer.** Write placeholder text with
-`edit_page_layout("header_footer", side="footer", which="primary", text="NN")`,
-insert the field over it with `edit_fields("insert", target={"text": "NN",
-"container": "footer"}, field="page")`, then prepend the surrounding words with
-`edit_text` at the returned token, because the field insert consumes the text it
-was aimed at. Footer and header offsets are story-relative, so these targets land
-in the footer rather than the body.
+**Page number in a footer.** Use
+`edit_page_layout("page_numbers", side="footer", prefix="Page ")`. This replaces
+the selected footer story and applies its content-loss and linked-story guards.
 
 **Table of contents and table of figures.** `edit_fields("toc", target={...})` at the
 insertion point, with `toc_options` keys `upper_heading_level` and
@@ -393,9 +369,8 @@ target={...}, toc_options={"label": "Figure"})`. Refresh both with
 
 **Cross-reference.** Captions are SEQ fields. `edit_fields` supports only `page`,
 `date`, and `sequence` inserts, not REF fields. You can inspect an existing
-reference with `get_ooxml` and try its markup with `insert_ooxml`, but the Word
-build described above refuses WordprocessingML fragments. Caption numbering that
-follows the document scheme renumbers itself.
+reference with `get_ooxml` and try its markup with `insert_ooxml` if the Word
+build supports it. Caption numbering that follows the document scheme renumbers itself.
 
 **Numbering a list.** Select a target, then call
 `manage_list(target={...}, action="apply", list_format="number")` and
