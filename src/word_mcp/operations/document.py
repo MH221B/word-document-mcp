@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from word_mcp.history import ChangeStack, revert
+from word_mcp.history import ChangeStack, revert, word_redo, word_undo
 
 
 def revert_change(session, stack: ChangeStack, operation_id: int) -> dict:

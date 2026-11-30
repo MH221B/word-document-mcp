@@ -36,6 +36,8 @@ Searches stop at 50 candidates in any case. `limit` bounds the search itself,
 not just the returned list: the walk stops once that many matches are collected,
 and is dropped only when a `heading_path` filter runs after the search.
 `whole_word` asks Word for whole-word matches.
+Find results include `paragraph` in 1-based Word numbering alongside the legacy
+zero-based `paragraph_index`.
 `footnote`, `endnote`, and `comment`
 containers are accepted by the spec but not implemented in search, which reports
 `invalid_argument`.
@@ -67,11 +69,11 @@ rather than eating the break and merging the next paragraph into the heading.
 | `find_text` | `text`, `container`, `heading_path`, `style`, `wildcards`, `match_case`, `limit=20` (1-50), `whole_word=false` | Candidates with context. Never fails on ambiguity. When the index is cold, `heading_path` is null; the search does not build it. |
 | `inspect_document` | `refresh=false` | Template path, protection, track-changes state, styles, comments, revisions, bookmarks, content controls, properties. Read once per document version and cached, so a repeat call is nearly free; `refresh=true` re-reads it after a change made by hand in Word. |
 | `get_ooxml` | `target` | Flat WordprocessingML for the range. |
-| `document_context` | `mode="markdown"`, `max_chars=60000`, `cursor=0`, `include_tables=true`, `include_images=true` | The whole document as paragraph-numbered Markdown or plain text, bounded by `max_chars` from `cursor`; `next_cursor` and `truncated` continue a long read. Carries headings, table matrices, images, headers and footers, comment/revision summaries, document status, and `structure_source`. Reading it also sets the change baseline. |
+| `document_context` | `mode="markdown"` or `mode="text"`, `max_chars=60000`, `cursor=0`, `include_tables=true`, `include_images=true` | Paragraph-numbered Markdown or plain text. `max_chars` bounds only the text window, not the total response: paragraph numbers, tables, headers and other metadata are additional and can be large. `next_cursor` and `truncated` continue the text. Reading it also sets the change baseline. |
 | `read_paragraphs` | `start=1`, `end=None`, `with_styles=false`, `in_tables=false` | A 1-based paragraph range in Word's own body numbering, with `text`, `in_table`, and optional `style`; table paragraphs are skipped unless `in_tables=true`. |
 | `document_changes` | none | Paragraph text and count changes since the last `document_context` or `document_changes` read, with before/after ranges. The first read establishes a baseline and reports nothing; formatting-only changes are invisible. |
 | `document_images` | none | Pictures in one 1-based index (inline first), with `image_id`, alt text, width and height in points, paragraph, anchor offset, and `readable`. Returns `inline`, `floating`, `unreadable`, and `other_shapes` counts: text boxes, lines, groups, and OLE objects are not images and are not numbered. |
-| `get_image` | `image_index=1`, `image_id=""` | The embedded image bytes as base64, with name, MIME type, and byte count. Prefer `image_id`, which survives a wrap. An unreadable picture returns `unsupported_on_this_build` rather than empty bytes. |
+| `get_image` | `image_index=1`, `image_id=""` | The embedded image bytes as base64, with name, MIME type, and byte count; source bytes are limited to 8,000,000. Prefer `image_id`, which survives a wrap. An unreadable picture returns `unsupported_on_this_build` rather than empty bytes. |
 | `page_image` | `page=1`, `dpi=96` | One page as base64 PNG. Pages 1-10, 48-200 dpi, 12,000,000-pixel budget, and never past the document's page count. Needs the `images` extra and a build whose clipboard copy Pillow can read; otherwise `missing_extra` or `unsupported_on_this_build`. The clipboard is emptied before and after the copy, and the result reports `selection_restored` and `view_restored`. |
 | `read_tables` | `table_index=None` | Every table, or one, as a 2-D cell matrix on the visual grid. See the table detail below for merged cells, `grid_source`, and `word_unaddressable`. |
 
@@ -92,7 +94,7 @@ invisible.
 
 ## Editing
 
-`edit_text` (`target`, `action`, `text`, `position`, `format_mode`, `formatting`, `confirm`)
+`edit_text` (`target`, `action`, `text`, `position`, `format_mode`, `formatting`, `confirm`, `expect`)
 Actions: `insert`, `replace`, `delete`. `format_mode="explicit"` needs a
 `formatting` dict; otherwise the call is refused before anything is written.
 The result carries `at`, describing the
@@ -119,8 +121,10 @@ Counts and inspects every match before one Word ReplaceAll. `matched` is the
 pre-replacement count, `residual_matches` is the count afterwards, and `replaced`
 is the observed fall (`matched - residual_matches`). Word does not report how many
 replacements it made, so `replaced` is evidence, not Word's own tally;
-`verified=true` requires zero residual matches. A search over `limit` is refused.
-Counting passes do not mint anchor tokens.
+`verified=true` requires zero residual matches. `limit` must be 1–200; a search
+over that limit is refused. `expect_matches` guards the pre-count and protected
+content requires confirmation; Word's native replacement preserves destination
+formatting by default. Counting passes do not mint anchor tokens.
 
 `manage_style` (`action`, `target`, `name`, `based_on`, `formatting`, `confirm`, `template_path`)
 Actions: `list`, `create`, `update`, `delete`, `apply`, `roles`, `copy_from_template`.
@@ -206,13 +210,16 @@ containing table is not counted. A merged-away position raises
 `invalid_argument` rather than guessing a merge origin; writing the merge origin
 changes Word's merged cell once.
 
-`edit_page_layout` (`action`, `target`, `section`, `orientation`, `points`, `columns`, `side`, `which`, `text`, `different_first_page`, `odd_and_even`, `confirm`, `expect`)
-Actions: `page_setup`, `section_break`, `header_footer`, `flags`.
+`document_layout` reads page setup, flags and header/footer stories for all sections. `document_comments` lists comment threads; `document_revisions` lists tracked revisions and tracking state.
+
+`edit_page_layout` (`action`, `target`, `section`, `orientation`, `points`, `columns`, `side`, `which`, `text`, `different_first_page`, `odd_and_even`, `confirm`, `expect`, `prefix`, `suffix`, `alignment`)
+Actions: `page_setup`, `section_break`, `header_footer`, `flags`, `page_numbers`. Section 0 selects all sections except for section breaks. `page_numbers` replaces the chosen story with a PAGE field and optional prefix and suffix; the same linked-story, expect and content-loss guards apply.
 `points` keys: `top_margin`, `bottom_margin`, `left_margin`, `right_margin`, `page_width`, `page_height`, `header_distance`, `footer_distance`, `gutter`.
 `header_footer` replaces the whole header or footer story. A picture, field, or table in it is destroyed by that write and cannot be restored by `revert_change`, so it is refused with `content_loss_refused` unless `confirm=true`; the result's `removed` reports what the confirmed write deleted. `expect` refuses a stale story before writing. A story linked to the previous section is refused with `linked_story_refused` even with `confirm=true`, because it is the earlier section's shared story; `section`, `previous_section`, `side`, `which`, `linked_to_previous`, and `unchanged` describe that state. A direct write returns `linked_to_previous: false`. Word cannot store comments in a header or footer story, so `removed.comments` is 0 there.
 
 `edit_fields` (`action`, `target`, `field`, `toc_options`)
 Actions: `insert` (`field` is `page`, `date`, or `sequence`), `update`, `update_all`, `toc`, `table_of_figures`.
+`update_all` also updates tables of contents and figures and reports their counts.
 
 `edit_media` (`action`, `target`, `image_index`, `image_id`, `path`, `data`, `width`, `height`, `wrap`, `label`, `title`, `position`, `alt`, `text`, `expect`, `confirm`)
 Actions: `insert`, `size`, `wrap`, `caption`, `alt`, `replace`. `wrap` is `inline`, `square`, `tight`, `through`, or `top_bottom`. `image_id` is the stable address from `document_images`; `data` accepts a base64 data URI or raw base64, and `path` accepts a local file or an `https://` URL. Base64 and remote input is written to a temporary file that is removed when the call ends, including on failure. `alt` (or `text`) sets the alternative text. `insert` anchors the picture at the end of the target's paragraph, so the target text is never replaced, and it accepts only a main-body target: a header, footer, note, or text box is refused because its offsets are story-relative. `expect` still refuses a stale target with `expect_mismatch`. `replace` keeps the old size unless `width` or `height` is given, and `confirm` guards its deletion of the old image.
@@ -224,14 +231,50 @@ For `footnote` and `endnote`, `text` is the note body and the reference mark is 
 `edit_content_controls` (`action`, `target`, `control_index`, `control_type`, `tag`, `title`, `value`, `items`)
 Actions: `insert`, `set_value`, `list`. `control_type` is `rich_text`, `text`, `dropdown`, `date`, or `checkbox`. `list` reflects the live control set, so a control added by hand is not served from a stale cache; a hand change to a control's tag or title alone needs `inspect_document(refresh=true)`.
 
-`edit_annotations` (`action`, `target`, `text`, `comment_index`, `done`, `mode`, `confirm`)
-Actions: `add_comment`, `reply_comment`, `resolve_comment`, `delete_comment`, `track_changes` (`mode` is `on`, `off`, or `mine`), `accept_all`, `reject_all`.
+`edit_annotations` (`action`, `target`, `text`, `comment_index`, `done`, `mode`, `confirm`, `reply_index`)
+Actions: `add_comment`, `reply_comment`, `edit_comment`, `resolve_comment`, `delete_comment`, `track_changes` (`mode` is `on`, `off`, or `mine`), `accept_all`, `reject_all`. `reply_index=0` selects the root; positive values select a reply. Reply and resolution support depends on the Word build and can return `unsupported_on_this_build`.
 
 `set_document_properties` (`properties`)
 Built-in names: `Title`, `Author`, `Subject`, `Category`, `Comments`, `Keywords`, `Company`. Anything else becomes a custom property.
 
 `save_document` (none)
 Saves the pinned document. Nothing calls it implicitly, and AutoSave documents save themselves.
+
+`create_document(path="", template="", confirm=false)`, `open_document(path, activate=true)`,
+`activate_document(path_or_name)`, `close_document(save=false, confirm=false)`: explicit
+lifecycle operations. Open never closes another document. Closing unsaved changes
+without saving requires confirmation; untitled documents must first be saved with
+`save_document_as`. Pin changes clear anchors, history and the context baseline.
+
+`save_document_as(path, confirm=false)` saves under a new identity and clears those
+stores. `export_pdf(path, confirm=false)` exports the entire document without
+saving it or changing the pin. Existing destinations require confirmation; paths
+already open in Word are refused even with confirmation.
+
+`document_status()` reports saved and AutoSave state; AutoSave can be null where
+Word does not expose it. `set_autosave(enabled, confirm=false)` requires confirmation;
+when enabled, subsequent edits may persist immediately.
+
+`get_selection()` and `navigate_selection(action="move", unit="paragraph", count=1,
+page=1, bookmark="", extend=false)` operate only when the pinned document is
+active. `move` supports character, word, sentence, paragraph, line and story;
+`go_to` supports page, line, section and bookmark.
+
+`batch_edit(calls)` takes 1–25 entries of the form
+`{"tool": "find_text", "arguments": {"text": "example"}}`. Names and argument
+schemas are validated before any call runs. It runs only whitelisted tools,
+never nested batches, lifecycle or Word-history tools. It stops at the first
+failure, reports the completed prefix and does not roll it back. A failed call
+may itself have partially written; inspect its error and reread before retrying.
+If the overall worker deadline expires while the batch is running, the result is
+unknown and the worker may continue; reread before writing again.
+
+`undo_document(steps=1)` and `redo_document(steps=1)` perform at most 20
+individual steps on Word's shared history, which can include user actions.
+Results report the number Word confirmed, the requested count and whether it
+stopped early. These tools are distinct from `revert_change` and clear anchors,
+local history, cached structures and the changes baseline, including after an
+uncertain Word failure.
 
 `revert_change` (`operation_id`)
 Reverts the newest change only. Restores text and formatting, not deleted images, fields, or comments.

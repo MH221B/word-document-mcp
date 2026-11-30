@@ -3,18 +3,22 @@
 An MCP server that reads and edits the document you have open in Word desktop on
 Windows.
 
-It does not open documents and it does not save copies. It attaches to a document
-that is already open, so your edits appear in Word as you make them. Word keeps
-character offsets only in its object model, so the server cannot reconstruct them
-from the file. Every read and every edit is a live COM call.
+It attaches to a pinned document, and can explicitly create, open, close, save as,
+or export a document when requested. Opening never closes an existing document.
+Edits appear in Word as they are made; Word's AutoSave can persist them immediately
+when enabled. The server otherwise saves only on an explicit call.
 
 ## Setup
 
     uv venv
     uv pip install -e ".[dev]"
 
-Word must run in the same user session as the server, with the target document
-open.
+For Markdown authoring and page rendering, install the optional extras:
+
+    uv pip install -e ".[authoring,images]"
+
+Word must run in the same user session as the server. Connect to an open document
+or explicitly create or open one.
 
 ## Register with an MCP client
 
@@ -44,8 +48,9 @@ directly. Use `<path to this checkout>/.venv/Scripts/python.exe` on Windows, and
 
 ## How a session runs
 
-`connect_document` pins one open document. Every other tool acts on that pinned
-document, and on nothing else.
+`connect_document` pins one open document. Document operations use that pin;
+explicit lifecycle operations can change it, and `list_open_documents` lists
+open documents.
 
 ```text
 connect_document        pin one open document
@@ -54,9 +59,23 @@ connect_document        pin one open document
                         properties
   find_text             search for text, and get candidate tokens
   read_range            read a target, optionally with its formatting
-  document_context      the whole document as numbered Markdown, bounded, with continuation
+  document_context      paragraph-numbered text with a bounded body and continuation
   read_paragraphs       one 1-based paragraph range, optionally with styles
   document_changes      paragraph changes since the last context read
+  document_comments     comment threads and replies
+  document_revisions    tracked revisions and tracking status
+  document_layout       page setup and header/footer stories for each section
+  document_status       save, AutoSave and revision state of the pinned document
+  create_document / open_document / activate_document / close_document
+                        explicit lifecycle and pin management
+  save_document_as      save under a new identity, clearing anchors and history
+  export_pdf            export the whole document without saving it
+  get_selection / navigate_selection
+                        inspect or move the active pinned document's selection
+  set_autosave          change AutoSave with explicit confirmation
+  batch_edit            validated, non-atomic calls; stop on first failure
+  undo_document / redo_document
+                        bounded Word shared history; clears local anchors
   read_tables           every table, or one, as a 2-D cell matrix
   get_formatting        font and paragraph values, and deviations_from_style
   set_cell              write one table cell, guarded by `expect` and `confirm`
@@ -66,6 +85,31 @@ connect_document        pin one open document
   replace_section       replace one heading's body, guarded by confirm
   revert_change         undo the newest change
 ```
+
+The complete tool registry, grouped by purpose:
+
+- Connection: `list_open_documents`, `connect_document`, `disconnect_document`,
+  `create_document`, `open_document`, `activate_document`, `close_document`.
+- Inspection: `document_outline`, `read_range`, `get_formatting`, `find_text`,
+  `inspect_document`, `get_ooxml`, `document_context`, `read_paragraphs`,
+  `document_changes`, `document_images`, `get_image`, `page_image`, `read_tables`,
+  `document_comments`, `document_revisions`, `document_layout`, `document_status`,
+  `get_selection`.
+- Editing: `edit_text`, `format_text`, `apply_edits`, `replace_all`,
+  `insert_markdown`, `replace_section`, `edit_table`, `set_cell`, `edit_page_layout`,
+  `edit_fields`, `edit_media`, `edit_links`, `edit_content_controls`,
+  `edit_annotations`, `manage_style`, `manage_list`, `insert_ooxml`,
+  `set_document_properties`, `set_autosave`, `navigate_selection`.
+- Persistence and orchestration: `save_document`, `save_document_as`, `export_pdf`,
+  `revert_change`, `batch_edit`, `undo_document`, `redo_document`.
+
+`document_context.max_chars` limits its text window, **not the full response**:
+tables, paragraph numbers, headers, comments and other metadata are additional.
+`page_image` copies through the desktop clipboard and clears it; it does not
+preserve the previous clipboard contents.
+Local benchmark evidence, when available in this checkout, is in the ignored
+`docs/superpowers/reports/2026-10-28-find-parity-benchmark.md`; it does not
+establish an accepted dense-search optimization.
 
 A `target` names what to act on. A `token` from an earlier read is the most
 precise form, and it stays valid until the document changes. You can also target

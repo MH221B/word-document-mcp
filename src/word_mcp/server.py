@@ -8,12 +8,13 @@ from typing import Annotated, Any, Callable, Literal
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
-from word_mcp import context, inspect, media
+from word_mcp import context, dispatch, inspect, media, review_index
 from word_mcp.errors import WordMcpError
 from word_mcp.history import ChangeStack
 from word_mcp.operations import content as content_ops
 from word_mcp.operations import document as document_ops
 from word_mcp.operations import markdown as markdown_ops
+from word_mcp.operations import lifecycle as lifecycle_ops
 from word_mcp.operations import ooxml as ooxml_ops
 from word_mcp.operations import review as review_ops
 from word_mcp.operations import structure as structure_ops
@@ -187,6 +188,102 @@ def disconnect_document() -> str:
     return run(go)
 
 
+def _reset_document_stores() -> None:
+    inspect.TOKENS.clear()
+    HISTORY.clear()
+    SESSION.reset_context_baseline()
+    SESSION.invalidate_index()
+
+
+@mcp.tool()
+def create_document(path: str = "", template: str = "", confirm: bool = False) -> str:
+    """Create and pin a document; an existing destination needs confirmation."""
+    def go():
+        out = lifecycle_ops.create_document(SESSION, path, template, confirm)
+        _reset_document_stores()
+        return out
+    return run(go)
+
+
+@mcp.tool()
+def open_document(path: str, activate: bool = True) -> str:
+    """Open or pin an already-open document without closing other documents."""
+    def go():
+        out = lifecycle_ops.open_document(SESSION, path, activate)
+        _reset_document_stores()
+        return out
+    return run(go)
+
+
+@mcp.tool()
+def activate_document(path_or_name: str) -> str:
+    """Activate and pin a uniquely identified open document."""
+    def go():
+        out = lifecycle_ops.activate_document(SESSION, path_or_name)
+        _reset_document_stores()
+        return out
+    return run(go)
+
+
+@mcp.tool()
+def close_document(save: bool = False, confirm: bool = False) -> str:
+    """Close the pinned document; discarding unsaved edits requires confirmation."""
+    def go():
+        out = lifecycle_ops.close_document(SESSION, save, confirm)
+        _reset_document_stores()
+        return out
+    return run(go)
+
+
+@mcp.tool()
+def save_document_as(path: str, confirm: bool = False) -> str:
+    """Save the pinned document under a new identity and clear old anchors."""
+    def go():
+        try:
+            out = lifecycle_ops.save_document_as(SESSION, path, confirm)
+        except WordMcpError as exc:
+            if exc.details.get("identity_may_have_changed"):
+                _reset_document_stores()
+            raise
+        _reset_document_stores()
+        return {**out, "stores_reset": True}
+    return run(go)
+
+
+@mcp.tool()
+def export_pdf(path: str, confirm: bool = False) -> str:
+    """Export the whole document to PDF without saving or changing its pin."""
+    return run(lambda: lifecycle_ops.export_pdf(SESSION, path, confirm))
+
+
+@mcp.tool()
+def document_status() -> str:
+    """Read the pinned document's save, AutoSave, revision and window status."""
+    return run(lambda: lifecycle_ops.document_status(SESSION))
+
+
+@mcp.tool()
+def set_autosave(enabled: bool, confirm: bool = False) -> str:
+    """Change AutoSave only with confirmation; enabled edits may persist immediately."""
+    return run(lambda: lifecycle_ops.set_autosave(SESSION, enabled, confirm))
+
+
+@mcp.tool()
+def get_selection() -> str:
+    """Read the selection only when the pinned document is active."""
+    return run(lambda: lifecycle_ops.get_selection(SESSION))
+
+
+@mcp.tool()
+def navigate_selection(action: Literal["move", "go_to"] = "move", unit: str = "paragraph",
+                       count: int = 1, page: int = 1, bookmark: str = "",
+                       extend: bool = False) -> str:
+    """Navigate the active pinned document's selection."""
+    return run(lambda: lifecycle_ops.navigate_selection(
+        SESSION, action, unit, count, page, bookmark, extend
+    ))
+
+
 @mcp.tool()
 def document_outline(depth: int = 9, refresh: bool = False) -> str:
     """Headings, tables, sections, and images, each with an anchor token."""
@@ -213,7 +310,7 @@ def document_context(
     include_tables: bool = True,
     include_images: bool = True,
 ) -> str:
-    """Whole document as numbered Markdown or plain text, bounded by max_chars and cursor."""
+    """Document context: max_chars and cursor bound text only, not metadata or total output."""
     return run(lambda: context.document_context(
         SESSION, mode=mode, max_chars=max_chars, cursor=cursor,
         include_tables=include_tables, include_images=include_images,
@@ -508,7 +605,7 @@ def edit_table(
 
 @mcp.tool()
 def edit_page_layout(
-    action: Literal["page_setup", "section_break", "header_footer", "flags"],
+    action: Literal["page_setup", "section_break", "header_footer", "flags", "page_numbers"],
     target: dict | None = None,
     section: int = 1,
     orientation: Literal["", "portrait", "landscape"] = "",
@@ -521,6 +618,9 @@ def edit_page_layout(
     odd_and_even: bool | None = None,
     confirm: bool = False,
     expect: str | None = None,
+    prefix: str = "",
+    suffix: str = "",
+    alignment: Literal["", "left", "center", "right"] = "",
 ) -> str:
     """Page setup, section breaks, columns, headers and footers, and layout flags.
 
@@ -538,6 +638,7 @@ def edit_page_layout(
             orientation=orientation, points=points, columns=columns, side=side,
             which=which, text=text, different_first_page=different_first_page,
             odd_and_even=odd_and_even, confirm=confirm, expect=expect,
+            prefix=prefix, suffix=suffix, alignment=alignment,
         )
     # page_setup changes the index's sections (page size and orientation), and a
     # section_break changes the body, so both invalidate the index. header_footer
@@ -561,6 +662,24 @@ def edit_fields(
             toc_options=toc_options,
         )
     return mutate(go)
+
+
+@mcp.tool()
+def document_layout() -> str:
+    """Page setup and header/footer stories for every section."""
+    return run(lambda: structure_ops.document_layout(SESSION))
+
+
+@mcp.tool()
+def document_comments(include_resolved: bool = True) -> str:
+    """List comment threads and replies, including available resolution state."""
+    return run(lambda: review_index.comment_threads(SESSION, include_resolved))
+
+
+@mcp.tool()
+def document_revisions() -> str:
+    """List tracked revisions and the current tracking state."""
+    return run(lambda: review_index.revision_list(SESSION))
 
 
 @mcp.tool()
@@ -669,7 +788,7 @@ def edit_content_controls(
 @mcp.tool()
 def edit_annotations(
     action: Literal[
-        "add_comment", "reply_comment", "resolve_comment", "delete_comment",
+        "add_comment", "reply_comment", "edit_comment", "resolve_comment", "delete_comment",
         "track_changes", "accept_all", "reject_all",
     ],
     target: dict | None = None,
@@ -678,6 +797,7 @@ def edit_annotations(
     done: bool = True,
     mode: Literal["", "on", "off", "mine"] = "",
     confirm: bool = False,
+    reply_index: int = 0,
 ) -> str:
     """Comments, track changes mode, and accepting or rejecting revisions."""
     def go():
@@ -685,9 +805,10 @@ def edit_annotations(
         return review_ops.edit_annotations(
             SESSION, inspect.resolve, action=action, spec=spec, text=text,
             comment_index=comment_index, done=done, mode=mode, confirm=confirm,
+            reply_index=reply_index,
         )
     if action in (
-        "track_changes", "add_comment", "reply_comment", "resolve_comment", "delete_comment"
+        "track_changes", "add_comment", "reply_comment", "edit_comment", "resolve_comment", "delete_comment"
     ):
         effect = "inventory"
     else:
@@ -752,3 +873,30 @@ def replace_section(
             expect=expect, confirm=confirm, replace_heading=replace_heading,
         )
     return mutate(go, label="replace_section")
+
+
+# Names are explicitly whitelisted in dispatch; use the same registered tool
+# schemas as the MCP entry points, without permitting arbitrary globals.
+BATCH_CALLABLES = {name: globals()[name] for name in dispatch.BATCHABLE}
+BATCH_TOOLS = {name: mcp._tool_manager.get_tool(name) for name in dispatch.BATCHABLE}
+
+
+@mcp.tool()
+def batch_edit(calls: list[dict]) -> str:
+    """Run up to 25 validated, whitelisted calls; stop on failure, without rollback."""
+    return run(lambda: dispatch.execute(
+        dispatch.prepare(calls, BATCH_TOOLS),
+        lambda name, arguments: BATCH_CALLABLES[name](**arguments),
+    ))
+
+
+@mcp.tool()
+def undo_document(steps: Annotated[int, Field(strict=True, ge=1, le=20)] = 1) -> str:
+    """Undo 1–20 shared Word history records; clears local anchors and history."""
+    return run(lambda: document_ops.word_undo(SESSION, HISTORY, steps))
+
+
+@mcp.tool()
+def redo_document(steps: Annotated[int, Field(strict=True, ge=1, le=20)] = 1) -> str:
+    """Redo 1–20 shared Word history records; clears local anchors and history."""
+    return run(lambda: document_ops.word_redo(SESSION, HISTORY, steps))

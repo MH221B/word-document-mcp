@@ -12,6 +12,7 @@ from word_mcp.inspect import FONT_PROPS as _FONT_PROPS
 from word_mcp.session import story_range
 
 MAX_DEPTH = 20
+MAX_WORD_STEPS = 20
 
 
 @dataclass
@@ -115,3 +116,47 @@ def revert(session, stack: ChangeStack, op_id: int) -> dict:
         "description": change.description,
         "limits": "Text and formatting only. Deleted images, fields, and comments are not restored.",
     }
+
+
+def _word_history(session, stack: ChangeStack, steps: int, action: str) -> dict:
+    """Run bounded shared Word history, clearing local state even on failure."""
+    if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= MAX_WORD_STEPS:
+        raise InvalidArgument(f"steps must be an integer from 1 to {MAX_WORD_STEPS}.", steps=steps)
+    doc = session.doc()
+    session.require_writable()
+    completed = 0
+    try:
+        for _ in range(steps):
+            success = session.guard(lambda: getattr(doc, action)(1))
+            if not success:
+                break
+            completed += 1
+    except WordMcpError as exc:
+        exc.details.update(completed_steps=completed, outcome="unknown")
+        raise
+    except Exception as exc:
+        raise WordMcpError("Word history failed; reread the document before writing.",
+                           completed_steps=completed, outcome="unknown") from exc
+    finally:
+        from word_mcp import inspect
+
+        inspect.TOKENS.clear()
+        stack.clear()
+        session.take_result_range()
+        session.invalidate_index()
+        session.reset_context_baseline()
+    return {
+        "undone" if action == "Undo" else "redone": completed,
+        "requested": steps,
+        "stopped_early": completed != steps,
+        "state_reset": ["tokens", "history", "context_baseline", "index", "inventory"],
+        "scope": "Word's shared undo/redo stack; this is not revert_change.",
+    }
+
+
+def word_undo(session, stack: ChangeStack, steps: int = 1) -> dict:
+    return _word_history(session, stack, steps, "Undo")
+
+
+def word_redo(session, stack: ChangeStack, steps: int = 1) -> dict:
+    return _word_history(session, stack, steps, "Redo")

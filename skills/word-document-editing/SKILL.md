@@ -1,13 +1,14 @@
 ---
 name: word-document-editing
-description: 'Read and edit a Word document that is currently open in Word desktop on Windows, through the local word-mcp MCP server (tools list_open_documents, connect_document, disconnect_document, document_outline, read_range, find_text, get_formatting, inspect_document, get_ooxml, document_context, read_paragraphs, document_changes, edit_text, apply_edits, format_text, edit_table, read_tables, set_cell, edit_page_layout, edit_fields, edit_media, edit_links, edit_content_controls, edit_annotations, manage_style, manage_list, insert_ooxml, insert_markdown, replace_section, replace_all, document_images, get_image, page_image, revert_change, save_document, set_document_properties). Use when a task involves changing or inspecting a live Word document: inserting or replacing text, applying or auditing styles, tables, captions, headers, footers, page setup, fields, tables of contents, images, comments, tracked changes, or content controls in an open .docx, or when the user refers to word-mcp, "the document I have open", or wants edits to appear in Word right now.'
+description: 'Read and edit Word documents through the local word-mcp MCP server (tools list_open_documents, connect_document, disconnect_document, document_outline, read_range, get_formatting, find_text, inspect_document, get_ooxml, edit_text, format_text, apply_edits, replace_all, revert_change, save_document, set_document_properties, manage_style, manage_list, edit_table, edit_page_layout, edit_fields, edit_media, edit_links, edit_content_controls, edit_annotations, insert_ooxml, document_context, read_paragraphs, document_changes, document_images, get_image, page_image, insert_markdown, replace_section, read_tables, set_cell, document_comments, document_revisions, document_layout, create_document, open_document, activate_document, close_document, save_document_as, export_pdf, document_status, set_autosave, get_selection, navigate_selection, batch_edit, undo_document, redo_document). Use for inspecting or changing a live Word document, including text, styles, tables, media, page layout, fields, comments, revisions and document lifecycle.'
 ---
 
 # Editing a live Word document
 
-`word-mcp` edits the document the user has open in Word. It never opens or
-saves-as a document, so every operation acts on the live document in memory, and
-only the pinned document is reachable.
+`word-mcp` works with live Word documents through an explicit pin. It creates,
+opens, closes, saves-as or exports only when asked; opening never closes another
+document to make room. It does not save edits automatically, although Word's
+AutoSave can persist changes immediately if enabled.
 
 ## Quick start
 
@@ -26,8 +27,8 @@ style, then a heading path. Add `occurrence` only after seeing the candidates.
 Read first when you need candidates or formatting. For a single, immediately
 applied edit, targeting by text directly is fine: the first text-targeted edit is
 the probe, and if you get `ambiguous_target`, call `find_text` and narrow with
-`heading_path`, `occurrence`, or a candidate token. Every read returns a token
-per location, and the server holds the resolved Word range behind it, so an edit
+`heading_path`, `occurrence`, or a candidate token. Target-bearing reads can return
+tokens, and the server holds the resolved Word range behind each, so an edit
 lands where you read even if the document shifted in between. Every text edit
 returns an `at` token for the result, so edits chain without a verification read.
 Locations are never guessed: call `find_text` first when in doubt. `find_text`
@@ -47,8 +48,9 @@ token. Actions are `insert` (with `position` of `start`, `end`, or `replace`),
 `replace`, and `delete`. Prefer `replace` over delete then insert.
 
 **Read the whole document.** `document_context` returns paragraph-numbered
-Markdown or plain text, bounded by `max_chars` from `cursor`; page through it with
-`next_cursor` while `truncated` is true. It also sets the change baseline, so a
+Markdown or plain text. `max_chars` bounds only its text window, not the metadata
+or total output; page through the text with `next_cursor` while `truncated` is
+true. It also sets the change baseline, so a
 later `document_changes` reports paragraph text and count changes since that
 read. `read_paragraphs` reads one 1-based range in Word's own body numbering,
 optionally with styles and table-cell paragraphs.
@@ -121,23 +123,33 @@ with `container="footer"` stays in the footer. Name a section after a colon,
 `container="footer:2"`; a bare name means section 1. `which` is not reachable
 from a container, so `container` always means the primary header or footer.
 
-Putting a page number in a footer takes two steps, because inserting a field
-replaces the text it was aimed at. Insert the field over a placeholder, then put
-the literal text back in front of it:
+To replace a footer with a page-number field and prefix:
 
 ```
-edit_page_layout("header_footer", side="footer", which="primary", text="NN")
-res = edit_fields("insert", target={"text": "NN", "container": "footer"}, field="page")
-edit_text(res["at"]["token"], "insert", text="Page ", position="start")
+edit_page_layout("page_numbers", side="footer", prefix="Page ")
 ```
 
 The footer then reads "Page 1", with the number still a live field.
 
-**Comments and revisions.** `edit_annotations` adds, replies to, and deletes
-comments, and toggles track changes. Marking a comment done (`resolve_comment`)
-is not available on this Word build. Agent edits are not tracked unless you call
+**Comments and revisions.** `document_comments` lists threads and `document_revisions`
+lists tracked changes and tracking status. `document_layout` reads each section.
+`edit_annotations` adds, replies to, edits, resolves, and deletes
+comments, and toggles track changes. Replies and resolution depend on the Word
+build and can return `unsupported_on_this_build`. Agent edits are not tracked unless you call
 `track_changes` with `mode="on"` first, so do that before a review pass when the
 user wants to accept or reject your work.
+
+**Document lifecycle.** `create_document`, `open_document`, `activate_document`,
+`close_document`, `save_document_as` and `export_pdf` are explicit operations.
+`document_status` reads AutoSave; `set_autosave` requires confirmation.
+`get_selection` and `navigate_selection` require the pinned document to be active.
+Unsaved close without saving needs confirmation; pin changes and Save As clear anchors.
+
+**Batch and Word history.** `batch_edit` validates up to 25 whitelisted calls
+before running them in order. It stops at the first failure and is not atomic;
+earlier calls remain applied. `undo_document` and `redo_document` use Word's
+shared history (including user actions), not `revert_change`. Each requests at
+most 20 steps and clears local anchors, history and change baselines.
 
 **Images.** `document_images` lists pictures in one 1-based index (inline first)
 with `image_id`, alt text and size; `image_id` survives a wrap even though

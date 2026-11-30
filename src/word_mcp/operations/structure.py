@@ -789,6 +789,48 @@ LAYOUT_POINT_PROPERTIES = {
 }
 
 
+def document_layout(session):
+    from word_mcp.context import headers_footers
+
+    doc = session.doc()
+    sections = headers_footers(session)
+    for entry in sections:
+        number = entry["section"]
+        setup = session.guard(lambda: doc.Sections(number).PageSetup)
+        entry["orientation"] = (
+            "landscape" if session.guard(lambda: setup.Orientation) == WD_ORIENT_LANDSCAPE
+            else "portrait"
+        )
+        entry["page_size"] = {
+            name: float(session.guard(lambda p=prop: getattr(setup, p)))
+            for name, prop in LAYOUT_POINT_PROPERTIES.items()
+        }
+        entry["flags"] = {
+            "different_first_page": bool(session.guard(lambda: setup.DifferentFirstPageHeaderFooter)),
+            "odd_and_even": bool(session.guard(lambda: setup.OddAndEvenPagesHeaderFooter)),
+        }
+    return {"sections": sections, "count": len(sections)}
+
+
+def _layout_story(session, doc, number, side, which, expect, confirm):
+    if side not in ("header", "footer"):
+        raise InvalidArgument(f"Unknown side {side!r}.", allowed=["header", "footer"])
+    index = {"primary": 1, "first_page": 2, "even": 3}.get(which)
+    if index is None:
+        raise InvalidArgument(f"Unknown header or footer {which!r}.")
+    section = session.guard(lambda: doc.Sections(number))
+    host = session.guard(lambda: (section.Headers if side == "header" else section.Footers)(index))
+    if bool(session.guard(lambda: host.LinkToPrevious)):
+        raise LinkedStoryRefused(
+            f"Section {number}'s {side} is linked to the previous section.",
+            section=number, previous_section=number - 1, side=side, which=which,
+            linked_to_previous=True, unchanged=True,
+        )
+    story = session.guard(lambda: host.Range)
+    check_expect(session, story, expect)
+    return story, inspect_removal(session, story, confirm)
+
+
 def edit_page_layout(
     session,
     resolve,
@@ -805,10 +847,33 @@ def edit_page_layout(
     odd_and_even: bool | None = None,
     confirm: bool = False,
     expect: str | None = None,
+    prefix: str = "",
+    suffix: str = "",
+    alignment: str = "",
 ) -> dict:
     doc = session.doc()
     session.require_writable()
     count = int(session.guard(lambda: doc.Sections.Count))
+    if section == 0 and action in ("page_setup", "header_footer", "flags", "page_numbers"):
+        if action in ("header_footer", "page_numbers"):
+            for number in range(1, count + 1):
+                _layout_story(session, doc, number, side, which, expect, confirm)
+        results = []
+        for number in range(1, count + 1):
+            try:
+                results.append(edit_page_layout(
+                    session, resolve, action, spec, number, orientation, points, columns,
+                    side, which, text, different_first_page, odd_and_even, confirm, expect,
+                    prefix, suffix, alignment,
+                ))
+            except Exception as exc:
+                if results and hasattr(exc, "details"):
+                    exc.details.update(partial=True, completed_sections=list(range(1, number)))
+                raise
+        combined = {**(results[-1] if results else {}), "sections": list(range(1, count + 1))}
+        if action == "page_numbers":
+            combined["page_numbers"] = len(results)
+        return combined
     if section < 1 or section > count:
         raise InvalidArgument(f"Section {section} is out of range.", sections=count)
     target_section = session.guard(lambda: doc.Sections(section))
@@ -839,6 +904,7 @@ def edit_page_layout(
             session.guard(lambda: setup.TextColumns.SetCount(columns))
         return {
             "section": section,
+            "sections": [section],
             "orientation": "landscape" if session.guard(lambda: setup.Orientation) == WD_ORIENT_LANDSCAPE else "portrait",
             "columns": columns,
             "applied": points or {},
@@ -849,6 +915,29 @@ def edit_page_layout(
         kind = WD_SECTION_BREAK_CONTINUOUS if columns == 0 else WD_SECTION_BREAK_NEXT_PAGE
         session.guard(lambda: match.handle.InsertBreak(kind))
         return {"section_break": "continuous" if columns == 0 else "next_page", "at": match.describe()}
+
+    if action == "page_numbers":
+        if alignment not in ("", "left", "center", "right"):
+            raise InvalidArgument("Unknown page-number alignment.")
+        story, removed = _layout_story(session, doc, section, side, which, expect, confirm)
+        session.guard(lambda: setattr(story, "Text", prefix))
+        point = session.guard(lambda: story.Duplicate)
+        session.guard(lambda: point.Collapse(0))
+        session.guard(lambda: point.Fields.Add(point, WD_FIELD_PAGE))
+        if suffix:
+            index = {"primary": 1, "first_page": 2, "even": 3}[which]
+            host = session.guard(lambda: (target_section.Headers if side == "header"
+                                          else target_section.Footers)(index))
+            tail = session.guard(lambda: host.Range.Duplicate)
+            end = int(session.guard(lambda: tail.End))
+            session.guard(lambda: tail.SetRange(end - 1, end - 1))
+            session.guard(lambda: setattr(tail, "Text", suffix))
+        if alignment:
+            session.guard(lambda: setattr(story.ParagraphFormat, "Alignment",
+                                          {"left": 0, "center": 1, "right": 2}[alignment]))
+        return {"section": section, "sections": [section], "page_numbers": 1,
+                "side": side, "which": which, "prefix": prefix, "suffix": suffix,
+                "removed": removed}
 
     if action == "header_footer":
         if side not in ("header", "footer"):
@@ -895,6 +984,7 @@ def edit_page_layout(
         session.guard(lambda: setattr(story, "Text", text))
         return {
             "section": section,
+            "sections": [section],
             "side": side,
             "which": which,
             "linked_to_previous": False,
@@ -908,10 +998,11 @@ def edit_page_layout(
             session.guard(lambda: setattr(setup, "DifferentFirstPageHeaderFooter", different_first_page))
         if odd_and_even is not None:
             session.guard(lambda: setattr(setup, "OddAndEvenPagesHeaderFooter", odd_and_even))
-        return {"different_first_page": different_first_page, "odd_and_even": odd_and_even}
+        return {"different_first_page": different_first_page, "odd_and_even": odd_and_even,
+                "sections": [section]}
 
     raise InvalidArgument(
-        f"Unknown action {action!r}.", allowed=["page_setup", "section_break", "header_footer", "flags"]
+        f"Unknown action {action!r}.", allowed=["page_setup", "section_break", "header_footer", "flags", "page_numbers"]
     )
 
 
@@ -942,7 +1033,13 @@ def edit_fields(
 
     if action == "update_all":
         session.guard(lambda: doc.Fields.Update())
-        return {"updated": "all fields"}
+        tocs = int(session.guard(lambda: doc.TablesOfContents.Count))
+        for index in range(1, tocs + 1):
+            session.guard(lambda i=index: doc.TablesOfContents(i).Update())
+        tofs = int(session.guard(lambda: doc.TablesOfFigures.Count))
+        for index in range(1, tofs + 1):
+            session.guard(lambda i=index: doc.TablesOfFigures(i).Update())
+        return {"updated": "all fields", "tables_of_contents": tocs, "tables_of_figures": tofs}
 
     if action == "update":
         match = resolve(session, spec)

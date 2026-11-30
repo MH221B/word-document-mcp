@@ -136,19 +136,40 @@ def test_registered_tools_match_the_documented_set():
         "edit_links", "edit_content_controls", "edit_annotations", "insert_ooxml",
         "insert_markdown", "replace_section", "read_tables", "set_cell",
         "replace_all", "document_context", "read_paragraphs", "document_changes",
-        "document_images", "get_image", "page_image",
+        "document_images", "get_image", "page_image", "document_comments",
+        "document_revisions", "document_layout",
+        "create_document", "open_document", "activate_document", "close_document",
+        "save_document_as", "export_pdf", "document_status", "set_autosave",
+        "get_selection", "navigate_selection",
+        "batch_edit", "undo_document", "redo_document",
     }
+    assert len(names) == 52
     assert names == expected
 
 
 def test_skill_md_lists_every_tool():
+    import re
     from pathlib import Path
 
     from word_mcp.server import mcp
 
+    names = {t.name for t in mcp._tool_manager.list_tools()}
     skill = Path("skills/word-document-editing/SKILL.md").read_text(encoding="utf-8")
-    missing = [t.name for t in mcp._tool_manager.list_tools() if t.name not in skill]
-    assert missing == []
+    description = skill.split("---", 2)[1]
+    for text in (skill, description,
+                 Path("skills/word-document-editing/REFERENCE.md").read_text(encoding="utf-8"),
+                 Path("README.md").read_text(encoding="utf-8")):
+        assert sorted(name for name in names if not re.search(rf"\b{re.escape(name)}\b", text)) == []
+
+
+def test_public_mcp_registry_matches_local_registry():
+    import asyncio
+
+    from word_mcp.server import mcp
+
+    public = asyncio.run(mcp.list_tools())
+    assert {tool.name for tool in public} == {tool.name for tool in mcp._tool_manager.list_tools()}
+    assert len(public) == 52
 
 
 def test_target_spec_rejects_unknown_keys_and_container():

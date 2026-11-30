@@ -204,13 +204,22 @@ class ComWordSession:
                 f"{key!r} matches more than one open document.",
                 candidates=[info.name for _, info in matches],
             )
-        self._doc = matches[0][0]
-        self._info = matches[0][1]
+        return self.adopt(matches[0][0])
+
+    @_on_worker
+    def adopt(self, doc: Any) -> DocumentInfo:
+        """Pin a document on the worker and discard document-scoped caches."""
+        info = self.guard(lambda: self._info_for(doc))
+        self._doc = doc
+        self._info = info
         self._index = None
         self._inventory = None
         self._inventory_fingerprint = None
+        self._context_baseline = None
         self._macro_ok = None
         self._macro_retry_after = 0.0
+        self._result_range = None
+        self._validated = True
         return self._info
 
     @_on_worker
@@ -220,6 +229,8 @@ class ComWordSession:
         self._index = None
         self._inventory = None
         self._inventory_fingerprint = None
+        self._context_baseline = None
+        self._result_range = None
         self._validated = False
 
     def pinned(self) -> DocumentInfo | None:
