@@ -23,6 +23,45 @@ class ScanFailed(Exception):
 
 VBA_PROBE = "Function ProbePing() As Long\r\n    ProbePing = 1\r\nEnd Function\r\n"
 
+VBA_BODY_STYLES = (
+    "Function BodyStyles(fullName As String) As Variant\r\n"
+    "    Dim d As Document, p As Paragraph, name As String\r\n"
+    "    Dim found(1 To 3) As Boolean\r\n"
+    "    For Each d In Application.Documents\r\n"
+    "        If StrComp(d.FullName, fullName, vbTextCompare) = 0 Then Exit For\r\n"
+    "    Next d\r\n"
+    "    For Each p In d.Paragraphs\r\n"
+    "        If p.OutlineLevel >= 10 Then\r\n"
+    "            name = \"\"\r\n"
+    "            On Error Resume Next\r\n"
+    "            name = p.Range.Style.NameLocal\r\n"
+    "            On Error GoTo 0\r\n"
+    "            Select Case name\r\n"
+    "                Case \"Body Text\": found(1) = True\r\n"
+    "                Case \"Normal\": found(2) = True\r\n"
+    "                Case \"Paragraph\": found(3) = True\r\n"
+    "            End Select\r\n"
+    "        End If\r\n"
+    "    Next p\r\n"
+    "    BodyStyles = found\r\n"
+    "End Function\r\n"
+)
+
+VBA_PARAGRAPH_TEXTS = (
+    "Function ParagraphTexts(fullName As String) As Variant\r\n"
+    "    Dim d As Document, p As Paragraph, texts() As String, i As Long\r\n"
+    "    For Each d In Application.Documents\r\n"
+    "        If StrComp(d.FullName, fullName, vbTextCompare) = 0 Then Exit For\r\n"
+    "    Next d\r\n"
+    "    ReDim texts(1 To d.Paragraphs.Count)\r\n"
+    "    For Each p In d.Paragraphs\r\n"
+    "        i = i + 1\r\n"
+    "        texts(i) = p.Range.Text\r\n"
+    "    Next p\r\n"
+    "    ParagraphTexts = texts\r\n"
+    "End Function\r\n"
+)
+
 VBA_SCAN = (
     "Function ScanDoc(fullName As String) As Variant\r\n"
     "    Dim d As Document\r\n"
@@ -133,6 +172,46 @@ def scan(session: Any, doc: Any) -> tuple:
     finally:
         session.guard(lambda: tmp.Close(SaveChanges=0))
     return tuple(raw)
+
+
+def paragraph_texts(session: Any, doc: Any) -> list[str]:
+    """Read Word's actual paragraph ranges in one VBA call."""
+    app = session.app()
+    target = str(session.guard(lambda: doc.FullName))
+    tmp = session.guard(lambda: app.Documents.Add())
+    try:
+        mod = session.guard(lambda: _inject(tmp, "McpParagraphs", VBA_PARAGRAPH_TEXTS))
+        try:
+            raw = session.guard(lambda: app.Run("McpParagraphs.ParagraphTexts", target))
+        except (MacrosUnavailable, WordBusy, WordDisconnected, WordNotRunning):
+            raise
+        except Exception as exc:
+            raise ScanFailed(str(exc)) from exc
+        finally:
+            session.guard(lambda: tmp.VBProject.VBComponents.Remove(mod))
+    finally:
+        session.guard(lambda: tmp.Close(SaveChanges=0))
+    return [str(text) for text in raw]
+
+
+def body_styles(session: Any, doc: Any) -> set[str]:
+    """Find body paragraph styles in Word without one COM call per property."""
+    app = session.app()
+    target = str(session.guard(lambda: doc.FullName))
+    tmp = session.guard(lambda: app.Documents.Add())
+    try:
+        mod = session.guard(lambda: _inject(tmp, "McpBodyStyles", VBA_BODY_STYLES))
+        try:
+            raw = session.guard(lambda: app.Run("McpBodyStyles.BodyStyles", target))
+        except (MacrosUnavailable, WordBusy, WordDisconnected, WordNotRunning):
+            raise
+        except Exception as exc:
+            raise ScanFailed(str(exc)) from exc
+        finally:
+            session.guard(lambda: tmp.VBProject.VBComponents.Remove(mod))
+    finally:
+        session.guard(lambda: tmp.Close(SaveChanges=0))
+    return {name for name, used in zip(("Body Text", "Normal", "Paragraph"), raw) if used}
 
 
 def rows_to_shapes(rows: list[tuple]) -> tuple[list[int], list, dict]:

@@ -327,12 +327,18 @@ from Word. `expected_blocks`/`actual_blocks` list the first `blocks_listed` (20)
 blocks, and `blocks_truncated` says whether there were more. If Word cannot group
 the undo record, `undo_grouped` is false.
 
-`replace_section` (`heading`, `heading_path`, `markdown_text`, `expect`, `confirm`, `replace_heading`)
+`replace_section` (`heading`, `heading_path`, `heading_token`, `markdown_text`, `expect`, `confirm`, `replace_heading`)
 Replaces one heading's body in place. `expect` refuses stale text with
 `expect_mismatch`. Images, comments, tables, and fields need `confirm=true`, or
 the call refuses with `content_loss_refused`. A section break is refused even
 with confirm. `replace_heading=true` needs the Markdown to start with a heading
 and keeps the heading's level. Replacement Markdown is capped at 200 blocks. A
+`heading_token` from `document_outline` identifies the exact heading when text
+matches more than one heading; an empty `heading_path` does not disambiguate it.
+Remove the Markdown's top-level heading if the existing Word heading should stay.
+Resolve relative image paths against the Markdown file before calling the tool.
+Word operations have a 60-second deadline; a timed-out write may still finish on
+the COM worker, so inspect the document before attempting it again. A
 body that holds a table is written after the old body and the old body is then
 removed, so a failed write cannot leave the section empty; the payload reports
 `heading_text`, `heading_preserved`, `heading_replaced`,

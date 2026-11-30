@@ -73,6 +73,10 @@ heading and section breaks. It refuses images, comments, tables, or fields
 without `confirm=true`, refuses a section break even with confirm, and
 `replace_heading=true` only works when the Markdown starts with a heading. Both
 tools list the first 20 blocks and set `blocks_truncated` when there are more.
+When headings share a name, pass the intended heading's token from
+`document_outline` as `heading_token`; an empty `heading_path` does not distinguish
+root headings from nested matches. A Word operation has a 60-second deadline.
+If it times out, its outcome may be unknown: inspect Word before retrying a write.
 
 **Add content to a templated document.** `format_mode` decides the formatting.
 `inherit` is the default and behaves as if the user typed at that point, direct

@@ -238,6 +238,7 @@ def replace_section(
     expect: str | None = None,
     confirm: bool = False,
     replace_heading: bool = False,
+    heading_token: str | None = None,
 ) -> dict:
     """Replace one heading's body; the heading and section breaks survive.
 
@@ -249,7 +250,9 @@ def replace_section(
     """
     doc = session.doc()
     session.require_writable()
-    position = resolve_heading(session, text=heading, heading_path=heading_path)
+    position = resolve_heading(
+        session, text=heading, heading_path=heading_path, token=heading_token
+    )
     bounds = section_bounds(session, position)
     body = session.guard(lambda: doc.Range(bounds.body_start, bounds.body_end))
     check_expect(session, body, expect)

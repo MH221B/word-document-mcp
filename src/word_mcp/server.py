@@ -865,12 +865,14 @@ def replace_section(
     expect: str | None = None,
     confirm: bool = False,
     replace_heading: bool = False,
+    heading_token: str = "",
 ) -> str:
     """Replace one heading section's body; the heading and section breaks survive."""
     def go():
         return markdown_ops.replace_section(
             SESSION, heading or None, heading_path or None, markdown_text,
             expect=expect, confirm=confirm, replace_heading=replace_heading,
+            heading_token=heading_token or None,
         )
     return mutate(go, label="replace_section")
 

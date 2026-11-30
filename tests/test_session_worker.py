@@ -200,3 +200,14 @@ def test_a_closed_session_refuses_com_work():
     session.shutdown()
     with pytest.raises(WordDisconnected):
         session.call_operation(lambda: "never")
+
+
+def test_operation_deadline_is_one_minute(monkeypatch):
+    from word_mcp import session as session_module
+
+    session = ComWordSession()
+    deadlines = []
+    monkeypatch.setattr(session, "_call", lambda fn, timeout=None: deadlines.append(timeout))
+    session.call_operation(lambda: None)
+    assert deadlines == [60.0]
+    assert session_module.OPERATION_TIMEOUT_SECONDS == 60.0

@@ -14,6 +14,59 @@ from word_mcp import context, server
 pytestmark = pytest.mark.integration
 
 
+def test_warm_context_with_many_revisions(disposable):
+    session = disposable
+
+    def add_revisions():
+        doc = session.doc()
+        doc.Range(0, 0).InsertBefore("x " * 105)
+        doc.TrackRevisions = True
+        for i in reversed(range(105)):
+            doc.Range(i * 2, i * 2 + 1).Text = "y"
+        doc.TrackRevisions = False
+        return int(doc.Revisions.Count)
+
+    count = session.call_operation(add_revisions)
+    assert count > context.MAX_LISTED
+    session.call_operation(lambda: session.index())
+    payload = session.call_operation(
+        lambda: context.document_context(
+            session, max_chars=1000, include_tables=False, include_images=False
+        )
+    )
+    assert payload["revisions"]["count"] == count
+    assert len(payload["revisions"]["items"]) == context.MAX_LISTED
+    assert payload["revisions"]["items"][0]["text"]
+
+
+def test_complex_table_paragraph_bulk_split_matches_word(tables_document, monkeypatch):
+    session = tables_document.session
+
+    def compare():
+        doc = session.doc()
+        doc.Range(0, 0).InsertBefore("emoji \U0001f680\r")
+        doc.Range(3, 3).InsertBreak(2)
+        split = context.split_paragraphs(str(doc.Content.Text))
+        actual = [str(doc.Paragraphs(i).Range.Text)
+                  for i in range(1, int(doc.Paragraphs.Count) + 1)]
+        return split, actual
+
+    split, actual = session.call_operation(compare)
+    assert split == actual
+    session.call_operation(lambda: session.index())
+    if not session.call_operation(lambda: session.macro_available()):
+        pytest.skip("VBA automation is unavailable")
+    original_split = context.split_paragraphs
+    monkeypatch.setattr(context, "split_paragraphs", lambda text: original_split(text) + [""])
+    assert session.call_operation(lambda: context._paragraph_texts(session)) == actual
+    payload = session.call_operation(
+        lambda: context.document_context(
+            session, max_chars=1000, include_tables=False, include_images=False
+        )
+    )
+    assert payload["paragraphs"]["count"] == len(actual)
+
+
 def test_read_paragraphs_matches_word_and_context(disposable):
     session = disposable
     total = int(session.guard(lambda: session.doc().Paragraphs.Count))

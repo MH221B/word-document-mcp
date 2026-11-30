@@ -14,7 +14,7 @@ DEFAULT_MAX_CHARS = 60_000
 MAX_MAX_CHARS = 200_000
 MAX_LISTED = 100
 WD_WITH_IN_TABLE = 12
-PARAGRAPH_END = re.compile(r"(?<=[\r\x07\x0c])")
+PARAGRAPH_END = re.compile(r"(?<=\r)(?!\x07)|(?<=[\x07\x0c])")
 W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
@@ -340,6 +340,18 @@ def _paragraph_texts(session) -> list[str]:
     expected = int(session.guard(lambda: doc.Paragraphs.Count))
     if len(parts) == expected:
         return parts
+    from word_mcp import macroscan
+    from word_mcp.errors import MacrosUnavailable
+
+    if session.macro_available():
+        try:
+            parts = macroscan.paragraph_texts(session, doc)
+            if len(parts) == expected:
+                return parts
+        except MacrosUnavailable:
+            session.drop_macro()
+        except macroscan.ScanFailed:
+            pass
     return [
         str(session.guard(lambda i=i: doc.Paragraphs(i).Range.Text))
         for i in range(1, expected + 1)
@@ -390,12 +402,24 @@ def headers_footers(session) -> list[dict]:
 def annotations_summary(session) -> dict:
     """Comment threads, revisions and footnotes, bounded for context output."""
     doc = session.doc()
-    comments = session.guard(lambda: list(doc.Comments))
-    revisions = session.guard(lambda: list(doc.Revisions))
-    footnotes = session.guard(lambda: list(doc.Footnotes))
+    comments_count = int(session.guard(lambda: doc.Comments.Count))
+    revisions_count = int(session.guard(lambda: doc.Revisions.Count))
+    footnotes_count = int(session.guard(lambda: doc.Footnotes.Count))
+    comments = [
+        session.guard(lambda i=i: doc.Comments(i))
+        for i in range(1, min(comments_count, MAX_LISTED) + 1)
+    ]
+    revisions = [
+        session.guard(lambda i=i: doc.Revisions(i))
+        for i in range(1, min(revisions_count, MAX_LISTED) + 1)
+    ]
+    footnotes = [
+        session.guard(lambda i=i: doc.Footnotes(i))
+        for i in range(1, min(footnotes_count, MAX_LISTED) + 1)
+    ]
     return {
         "comments": {
-            "count": len(comments),
+            "count": comments_count,
             "threads": [
                 {
                     "author": str(_value(session, lambda c=c: c.Author, "")),
@@ -406,7 +430,7 @@ def annotations_summary(session) -> dict:
             ],
         },
         "revisions": {
-            "count": len(revisions),
+            "count": revisions_count,
             "items": [
                 {
                     "type": int(_value(session, lambda r=r: r.Type, -1)),
@@ -417,7 +441,7 @@ def annotations_summary(session) -> dict:
             ],
         },
         "footnotes": {
-            "count": len(footnotes),
+            "count": footnotes_count,
             "items": [
                 str(_value(session, lambda f=f: f.Range.Text, ""))[:200]
                 for f in footnotes[:MAX_LISTED]
@@ -534,6 +558,8 @@ def document_context(
     session.set_context_baseline(
         (identity.path if identity else "", [normalise(text) for text in texts])
     )
+    headers = headers_footers(session)
+    annotations = annotations_summary(session)
     payload = {
         "mode": mode,
         "document": status,
@@ -550,8 +576,8 @@ def document_context(
         ],
         "tables": table_rows if include_tables else [],
         "images": [],
-        "headers_footers": headers_footers(session),
-        **annotations_summary(session),
+        "headers_footers": headers,
+        **annotations,
         "structure_source": index.source,
     }
     # Imported here so context.py does not depend on media.py at module load;

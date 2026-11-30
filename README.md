@@ -82,7 +82,8 @@ connect_document        pin one open document
   edit_text             insert, replace, or delete, then report the new range as
                         `at`
   insert_markdown       Markdown at a target, a section end, or the cursor
-  replace_section       replace one heading's body, guarded by confirm
+  replace_section       replace one heading's body, guarded by confirm;
+                        heading_token selects an exact heading from the outline
   revert_change         undo the newest change
 ```
 

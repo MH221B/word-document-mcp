@@ -30,8 +30,12 @@ from word_mcp.errors import (
     AmbiguousTarget,
     ConfirmationRequired,
     InvalidArgument,
+    MacrosUnavailable,
     TargetNotFound,
     UnsupportedOnThisBuild,
+    WordBusy,
+    WordDisconnected,
+    WordNotRunning,
 )
 from word_mcp.inspect import TOKENS
 
@@ -315,11 +319,27 @@ def _body_style(session, doc, names: set[str]) -> str:
     candidates = [name for name in ("Body Text", "Normal", "Paragraph") if name in names]
     if not candidates:
         return "Normal"
+    if session.macro_available():
+        from word_mcp import macroscan
+
+        try:
+            used = macroscan.body_styles(session, doc)
+            return next((name for name in candidates if name in used),
+                        "Normal" if "Normal" in names else candidates[0])
+        except MacrosUnavailable:
+            session.drop_macro()
+        except (WordBusy, WordDisconnected, WordNotRunning):
+            raise
+        except Exception:
+            pass  # The COM scan remains available if the macro fails.
     counts = {name: 0 for name in candidates}
     for para in session.guard(lambda: raw_items(doc.Paragraphs)):
         if int(PARAGRAPH.get(para, "OutlineLevel")) < WD_OUTLINE_BODY_TEXT:
             continue
-        style = str(STYLE.get(RANGE.get(PARAGRAPH.get(para, "Range"), "Style"), "NameLocal"))
+        style_obj = RANGE.get(PARAGRAPH.get(para, "Range"), "Style")
+        if style_obj is None:
+            continue
+        style = str(STYLE.get(style_obj, "NameLocal"))
         if style in counts:
             counts[style] += 1
     for candidate in candidates:

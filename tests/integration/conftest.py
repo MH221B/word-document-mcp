@@ -57,7 +57,7 @@ class WordHost:
     timeout instead of hanging pytest forever.
     """
 
-    TIMEOUT_SECONDS = 300.0
+    TIMEOUT_SECONDS = 60.0
 
     def __init__(self) -> None:
         self._worker = ComWorker(name="word-live-fixture")
