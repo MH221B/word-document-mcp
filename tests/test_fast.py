@@ -155,8 +155,8 @@ def test_skill_and_reference_list_every_tool():
 
     names = {t.name for t in mcp._tool_manager.list_tools()}
     skill = Path("skills/word-document-editing/SKILL.md").read_text(encoding="utf-8")
-    description = skill.split("---", 2)[1]
-    for text in (skill, description,
+    body = skill.split("---", 2)[2]
+    for text in (body,
                  Path("skills/word-document-editing/REFERENCE.md").read_text(encoding="utf-8")):
         assert sorted(name for name in names if not re.search(rf"\b{re.escape(name)}\b", text)) == []
 

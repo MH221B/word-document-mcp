@@ -1,6 +1,6 @@
 ---
 name: word-document-editing
-description: 'Read and edit Word documents through the local word-mcp MCP server (tools list_open_documents, connect_document, disconnect_document, document_outline, read_range, get_formatting, find_text, inspect_document, get_ooxml, edit_text, format_text, apply_edits, replace_all, revert_change, save_document, set_document_properties, manage_style, manage_list, edit_table, edit_page_layout, edit_fields, edit_media, edit_links, edit_content_controls, edit_annotations, insert_ooxml, document_context, read_paragraphs, document_changes, document_images, get_image, page_image, insert_markdown, replace_section, read_tables, set_cell, document_comments, document_revisions, document_layout, create_document, open_document, activate_document, close_document, save_document_as, export_pdf, document_status, set_autosave, get_selection, navigate_selection, batch_edit, undo_document, redo_document). Use for inspecting or changing a live Word document, including text, styles, tables, media, page layout, fields, comments, revisions and document lifecycle.'
+description: 'Use when asked to read, edit, or review a live Microsoft Word document through the Word MCP server.'
 ---
 
 # Editing a live Word document
