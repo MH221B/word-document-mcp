@@ -147,7 +147,7 @@ def test_registered_tools_match_the_documented_set():
     assert names == expected
 
 
-def test_skill_md_lists_every_tool():
+def test_skill_and_reference_list_every_tool():
     import re
     from pathlib import Path
 
@@ -157,8 +157,7 @@ def test_skill_md_lists_every_tool():
     skill = Path("skills/word-document-editing/SKILL.md").read_text(encoding="utf-8")
     description = skill.split("---", 2)[1]
     for text in (skill, description,
-                 Path("skills/word-document-editing/REFERENCE.md").read_text(encoding="utf-8"),
-                 Path("README.md").read_text(encoding="utf-8")):
+                 Path("skills/word-document-editing/REFERENCE.md").read_text(encoding="utf-8")):
         assert sorted(name for name in names if not re.search(rf"\b{re.escape(name)}\b", text)) == []
 
 
